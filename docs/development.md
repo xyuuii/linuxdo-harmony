@@ -10,7 +10,7 @@
 
 `AdaptiveNavigationBar` 主导航展开时最大280×52vp、居中显示，图标21vp、标签11vp；收起为48vp圆钮，底部只保留系统避让。选中项通过图标、文字着色和无障碍选中状态表达，不再添加单项圆形底。2026年10月20日在同一台 Pura X View 对照 IT之家9.01主页实测，客户端展开宽度和底缘与其280×56vp栏对齐。主导航保留一个材质表面和五个稳定 key 的图标节点，由同一个弹簧 progress 连续驱动宽高、位置、图标位移与文字透明度；展开使用完整窗口宽居中，收起仍靠真实左右手侧。`HdsTabs` 的 `barHeight` 为0，只负责业务内容切换；展示宿主不接管原有导航、收放和双击回顶逻辑。
 
-首页顶部固定品牌/搜索/发帖与文字标签，选中加粗及短下划线，消息从底栏进入。内容采用原生 `Swiper` 连续跟手分页，拖动中同时显示当前页与邻页；五页分别保留内容、分页及滚动位置，预加载相邻页和点选目标。普通模式点击标签也有过渡，减少动态仍保留手指直接拖动，没有额外手写 Pan 与列表争抢手势。参考截图只保留在本机，未复制其它 App 的源码、图标或媒体资源。
+首页顶部固定品牌/搜索/发帖与文字标签，选中加粗及短下划线，消息从底栏进入。内容采用原生 `Swiper` 连续跟手分页，拖动中同时显示当前页与邻页；五页分别保留内容、分页及滚动位置，首次加载优先请求当前页，首屏返回后再预取邻页，主动点选的目标会立即加载。普通模式点击标签也有过渡，减少动态仍保留手指直接拖动，没有额外手写 Pan 与列表争抢手势。参考截图只保留在本机，未复制其它 App 的源码、图标或媒体资源。
 
 握姿适配使用官方 `motion.on('holdingHandChanged')`，只依据系统明确的左手/右手结果调整收起按钮侧别，不根据触点、设备倾斜或模拟数据猜测。前台订阅、后台和销毁取消；未握持、双手和未知保持上次明确侧别，没有明确结果时默认右边。机型不支持返回801时保留布局，模拟器无法验证握姿硬件。实现依据[智感握姿最佳实践](https://developer.huawei.com/consumer/cn/doc/best-practices/bpta-smart-reach)及[获取用户动作指导](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/motion-guidelines)。
 
@@ -43,7 +43,9 @@ Root / Navigation 负责扩展系统区，子 List / Refresh 不重复叠加 `ig
 - 缺失编辑/删除/回复权限按不允许处理，提交前再次向服务器核实。写请求超时提示结果未确认，避免自动重复提交。
 - 静态声明 `INTERNET` 和用于前台握姿感知的 `DETECT_GESTURE`，后者为普通级 `system_grant` 权限，不额外弹出动态授权；选文件走系统选择器，图片保存通过安全控件临时授权。
 
-“我的 → 关于与连接诊断 → 检测连接能力”可以对比系统 DNS、加密 DNS 及 Cloudflare 对照站点下的原生请求与 ArkWeb 连接。探测不发送论坛凭据，网页使用独立隐私模式，仅显示服务端的 TLS / SNI 结果；退出或完成后撤销临时 ArkWeb DoH 配置。该入口用于验证能力，当前未开启应用全链路的 DoH + ECH 免代理直连；DoH 可用不等于 ECH 生效。
+0.4.3 在没有已保存的 DNS 选择时进入自动模式。启动时立即给 ArkWeb 和原生请求设置上次选用的地址，首次使用时采用 Cloudflare 公共 DoH。进入前台后，客户端并发实测内置 Cloudflare、Google、Quad9、Edge 社区线路与社区 Gateway，向论坛发起不带账号信息的 HTTPS HEAD 请求。优先选择正常响应的最短时延线路。没有正常响应时，从 GitHub 清单检查允许的额外地址，再检查候选是否返回论坛的 ECH DNS 记录。仅确认解析时显示“仅解析”，仅连到人机验证时显示“需验证”，都不算论坛已打开。正常选择缓存 24 小时，其他结果最早 15 分钟后复查。使用 DoH 时，原生只读请求失败可用通过同源会话检查的 ArkWeb 重试一次，不重放写入。[GitHub 数据源与更新任务](https://github.com/disposable/public-dns/actions/workflows/publish-data.yml)
+
+“我的 → 关于与连接诊断 → 连接设置与检测”显示当前线路和本次检测结果，可重新自动选择、指定内置线路、保存自定义地址或切换到系统 DNS。未找到可用线路时保留原设置。手动选项持续生效，诊断结束或退出时恢复当前选择。域名是否通过 ECH 加密，以服务端返回的握手结果为准。
 
 2026-10-18 的独立原型已在关闭 VPN/代理的真机 Wi-Fi 下确认 Rustls 与 ArkWeb 的 ECH 回执，跑通现有登录会话的首页、帖子读取及进程重启自动恢复。10月19日补齐论坛与已验证 CDN 的浏览器图片读取，真机成功解码且用户确认恢复；上传、长期过盾及完整接入仍待验收，见 [ECH 方案验证](ech-feasibility.md)。实验源码与复现步骤在 [experiments/ech-probe](../experiments/ech-probe/README.md)，不作为当前普通调试版已支持全功能直连的声明。
 
@@ -61,6 +63,12 @@ node --test tests/*.test.mjs
 ```
 
 macOS 默认从 DevEco 的内置 TypeScript 路径执行测试；其他安装位置可设置 `DEVECO_TYPESCRIPT_PATH=/path/to/typescript/lib/typescript.js`。
+
+华为邀请测试使用 `appgallery` 产品，发行包名为 `com.xyuuii.linuxdo`。使用已有本机配置时，从 `build-profile.example.json5` 合入该产品及 entry 的 `applyToProducts`，并在 DevEco Studio 将此产品关联到相同包名的发布证书和发布 Profile。调试产品继续使用原包名。发行包可用以下命令构建。
+
+```sh
+./scripts/build.sh --product appgallery --build-mode release
+```
 
 在没有 HarmonyOS SDK 的机器上，仅执行离线逻辑测试：
 

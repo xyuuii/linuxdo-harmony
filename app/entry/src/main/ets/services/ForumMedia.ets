@@ -194,10 +194,10 @@ async function requestMedia(parsed: urlUtils.URL, scope: MediaScope, cancellatio
           try { request.destroy(); } catch { /* Already released. */ }
           reject(new ForumApiError(ForumErrorKind.Timeout, 0, '图片加载超时，请稍后重试'));
         }, 25000);
-        request.request(parsed.href, {
+        request.request(parsed.href, forumApi.withDns({
           method: http.RequestMethod.GET, header: headers, expectDataType: http.HttpDataType.ARRAY_BUFFER,
           usingCache: false, maxRedirects: 0, maxLimit: MAX_MEDIA_BYTES, connectTimeout: 6000, readTimeout: 20000
-        }).then((value: http.HttpResponse): void => {
+        })).then((value: http.HttpResponse): void => {
           if (!settled) { settled = true; resolve(value); }
         }).catch((error: BusinessError): void => {
           if (settled) { return; }

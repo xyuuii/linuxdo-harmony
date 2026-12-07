@@ -40,7 +40,7 @@ const feedClass = (feedSource.slice(start, end) + '\n}\n')
 // The controller and scroller stand in for native boundaries only. The actual
 // production state initialization, selection, prefetch and refresh methods run.
 // Follow-finger geometry and platform gesture arbitration stay in device QA.
-function runtime({ active = true, mounted = true, reduceMotion = false } = {}) {
+function runtime({ active = true, mounted = true, reduceMotion = false, firstPageReady = true } = {}) {
   const changes = [];
   const reads = [];
   const exported = load(feedClass, {
@@ -55,10 +55,22 @@ function runtime({ active = true, mounted = true, reduceMotion = false } = {}) {
     SwiperController: class { changeIndex(index, animate) { changes.push([index, animate]); } }
   });
   const feed = new exported.HomeTopicFeed();
-  Object.assign(feed, { active, mounted, onReadScroll: (...args) => reads.push(args) });
+  Object.assign(feed, { active, mounted, firstPageReady, onReadScroll: (...args) => reads.push(args) });
   const prefetched = () => feed.pages.filter(page => feed.shouldPrefetch(page.index)).map(page => page.index);
   return { feed, changes, reads, prefetched };
 }
+
+test('cold startup requests only the visible feed until it arrives, while a manual tab choice is immediate', () => {
+  const { feed, prefetched } = runtime({ firstPageReady: false });
+  assert.deepEqual(prefetched(), [0]);
+  feed.selectFilter(3);
+  assert.deepEqual(prefetched(), [0, 3]);
+  feed.pageChanged(3);
+  feed.firstPageReady = true;
+  assert.deepEqual(prefetched(), [2, 3, 4]);
+  feed.accountChanged();
+  assert.deepEqual(prefetched(), [3]);
+});
 
 test('tab clicks ask native Swiper to animate without changing the bound page before the native callback', () => {
   const { feed, changes } = runtime();

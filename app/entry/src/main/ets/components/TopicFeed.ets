@@ -15,6 +15,7 @@ export struct TopicFeed {
   @Param sortOrder: string = '';
   @Param topPeriod: string = 'weekly';
   @Param reloadSignal: number = 0;
+  @Param ownerId: number = 0;
   @Param refreshTopSignal: number = 0;
   @Param active: boolean = true;
   @Param prefetch: boolean = false;
@@ -26,6 +27,7 @@ export struct TopicFeed {
   @Param immersiveTop: boolean = false;
   @Event onReadScroll: (offset: number, state: ScrollState, source: ScrollSource) => void = (): void => {};
   @Event onOpenTopic: (id: number, postNumber: number) => void = (): void => {};
+  @Event onFirstPageLoaded: () => void = (): void => {};
   @Event onVerify: () => void = (): void => {};
   @Event onCategories: () => void = (): void => {};
   @Local items: TopicListItem[] = [];
@@ -118,7 +120,7 @@ export struct TopicFeed {
     this.configureTimer();
   }
 
-  @Monitor('reloadSignal')
+  @Monitor('reloadSignal', 'ownerId')
   onReload(): void {
     this.cancelRequest();
     this.pendingTopRefresh = false;
@@ -205,6 +207,7 @@ export struct TopicFeed {
       this.page = page;
       this.hasMore = result.hasMore;
       this.loaded = true;
+      if (page === 0) { this.onFirstPageLoaded(); }
       if (this.items.some((item: TopicListItem): boolean => item.topic.categoryId > 0 && item.category === undefined)) {
         void this.fillCategories(generation);
       }

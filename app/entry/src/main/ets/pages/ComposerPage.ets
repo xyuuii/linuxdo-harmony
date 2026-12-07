@@ -48,6 +48,7 @@ export struct ComposerPage {
   @Param topInset: number = 0;
   @Param bottomInset: number = 0;
   @Param presentedAsSheet: boolean = false;
+  @Param keyboardVisible: boolean = false;
   @Param dismissSignal: number = 0;
   @Param topicId: number = 0;
   @Param replyTo: number = 0;
@@ -64,6 +65,7 @@ export struct ComposerPage {
   @Local initialRaw: string = '';
   @Local topicTitle: string = '';
   @Local newTopicTitle: string = '';
+  @Local topicFieldsExpanded: boolean = true;
   @Local categoryId: number = 0;
   @Local tagsText: string = '';
   @Local categories: Category[] = [];
@@ -96,6 +98,17 @@ export struct ComposerPage {
   private titleController: TextInputController | undefined = undefined;
   private tagsController: TextInputController | undefined = undefined;
   private readonly emojis: string[] = ['😀', '😄', '😊', '👍', '❤️', '🎉', '🤝', '🤔', '🙏', '🚀', '✅', '💡'];
+
+  @Computed
+  get replySheet(): boolean { return this.presentedAsSheet && !this.creatingTopic; }
+
+  @Computed
+  get toolsEnabled(): boolean { return this.permitted && !this.loading && !this.submitting && !this.picking; }
+
+  @Computed
+  get canPreview(): boolean {
+    return this.previewing || (!this.loading && !this.submitting && !this.picking && !this.previewBusy && this.draftLoaded);
+  }
 
   aboutToAppear(): void {
     if (this.textAreaController === undefined) { this.textAreaController = new TextAreaController(); }
@@ -591,9 +604,9 @@ export struct ComposerPage {
     if (!this.draftLoaded) { return false; }
     if (this.draft !== this.initialRaw || this.attachments.length > 0 ||
       (this.creatingTopic && (this.newTopicTitle.length > 0 || this.categoryId > 0 || this.tagsText.length > 0))) {
-      this.getUIContext().showAlertDialog({ title: '离开编辑器？', message: '可以保留草稿，稍后继续编辑。',
-        primaryButton: { value: '保留草稿返回', action: (): void => { this.saveDraft().then((): void => { this.onDone(); }); } },
-        secondaryButton: { value: '丢弃草稿', action: (): void => { this.discard(); } } });
+      this.getUIContext().showAlertDialog({ title: '保存草稿？', message: '', backgroundColor: $r('app.color.surface'),
+        primaryButton: { value: '保存草稿', action: (): void => { this.saveDraft().then((): void => { this.onDone(); }); } },
+        secondaryButton: { value: '丢弃', fontColor: $r('app.color.error'), action: (): void => { this.discard(); } } });
       return true;
     }
     return false;
@@ -631,8 +644,10 @@ export struct ComposerPage {
   @Builder
   toolButton(tool: ComposerTool) {
     Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-      SymbolGlyph(tool.symbol).fontSize(22).fontColor([tool.selected ? $r('app.color.accent') : $r('app.color.text_primary')])
-    }.width(this.creatingTopic ? 44 : 48).height(48).enabled(tool.enabled).accessibilityText(tool.label)
+      SymbolGlyph(tool.symbol).fontSize(this.replySheet ? 20 : 22)
+        .fontColor([tool.selected ? $r('app.color.accent') : this.replySheet ? $r('app.color.text_secondary') : $r('app.color.text_primary')])
+    }.width(this.creatingTopic || this.replySheet ? 44 : 48).height(this.replySheet ? 44 : 48)
+      .enabled(tool.enabled).accessibilityText(tool.label)
       .accessibilitySelected(tool.selected).id(tool.id)
       .backgroundColor(tool.selected ? $r('app.color.selected_background') : Color.Transparent)
       .onClick(tool.action)
@@ -680,6 +695,11 @@ export struct ComposerPage {
       }.width(72)
       Text(this.title).fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
         .maxLines(1).textAlign(TextAlign.Center).layoutWeight(1).id('composer_sheet_title')
+      Button(this.previewing ? '编辑' : '预览', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(44).fontSize(14)
+        .enabled(this.canPreview)
+        .id('composer_topic_preview').onClick((): void => {
+          if (this.previewing) { this.cancelPreview(true); } else { void this.showPreview(); }
+        })
       Button(this.submitting ? '发布中' : '发布', { type: ButtonType.Capsule }).width(72).height(40).fontSize(15)
         .backgroundColor($r('app.color.accent')).fontColor($r('app.color.on_accent')).enabled(this.canSubmit)
         .onClick(() => { void this.submit(); }).id('composer_submit')
@@ -717,7 +737,8 @@ export struct ComposerPage {
             }.width('100%')
           }, (attachment: DraftAttachment): string => attachment.id)
         }.width('100%').padding({ left: 8, right: 8 })
-      }.width('100%').constraintSize({ maxHeight: this.presentedAsSheet ? 72 : 144 }).scrollBar(BarState.Off)
+      }.width('100%').constraintSize({ maxHeight: this.replySheet && this.keyboardVisible ? 44 : this.presentedAsSheet ? 72 : 144 })
+        .scrollBar(BarState.Off)
     }
   }
 
@@ -734,7 +755,7 @@ export struct ComposerPage {
         .layoutWeight(1).height(40).fontSize(14)
         .fontColor(this.previewing ? $r('app.color.accent') : $r('app.color.text_secondary'))
         .backgroundColor(this.previewing ? $r('app.color.surface') : Color.Transparent)
-        .enabled(this.draftLoaded && !this.loading && !this.submitting && !this.picking && !this.previewBusy)
+        .enabled(this.canPreview && !this.previewBusy)
         .accessibilitySelected(this.previewing).id('composer_preview_tab')
         .onClick((): void => { void this.showPreview(); })
     }.width('100%').padding(3).borderRadius(23).backgroundColor($r('app.color.page_background'))
@@ -770,108 +791,167 @@ export struct ComposerPage {
   }
 
   @Builder
+  editTools() {
+    Scroll() {
+      Row({ space: 4 }) {
+        this.toolButton({ symbol: $r('sys.symbol.picture'), label: '选择图片', id: 'composer_add_image',
+          enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: false,
+          action: (): void => { void this.chooseAttachment(true); } })
+        this.toolButton({ symbol: $r('sys.symbol.paperclip'), label: '选择附件', id: 'composer_add_attachment',
+          enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: false,
+          action: (): void => { void this.chooseAttachment(false); } })
+        this.toolButton({ symbol: $r('sys.symbol.face_smiling'), label: this.showEmoji ? '收起表情' : '插入表情', id: 'composer_show_emoji',
+          enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: this.showEmoji,
+          action: (): void => { this.toggleEmoji(); } })
+        this.toolButton({ symbol: $r('sys.symbol.bold'), label: '插入粗体', id: 'composer_insert_bold',
+          enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: false,
+          action: (): void => { this.insert('**内容**'); } })
+        this.toolButton({ symbol: $r('sys.symbol.list_bullet'), label: '插入列表', id: 'composer_insert_list',
+          enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: false,
+          action: (): void => { this.insert('- 列表项\n- 列表项'); } })
+        this.toolButton({ symbol: $r('sys.symbol.doc_text'), label: '插入代码块', id: 'composer_insert_code',
+          enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: false,
+          action: (): void => { this.insert('```\n代码\n```'); } })
+        this.toolButton({ symbol: $r('sys.symbol.link'), label: '插入链接', id: 'composer_insert_link',
+          enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: false,
+          action: (): void => { this.insert('[链接文字](https://)'); } })
+        if (this.creatingTopic) {
+          Text(`${this.draft.length} 字`).fontSize(11).fontColor($r('app.color.text_secondary'))
+            .width(72).textAlign(TextAlign.End).maxLines(1)
+        }
+      }.height(48)
+    }.width('100%').height(48)
+      .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+  }
+
+  @Builder
+  replyHeader() {
+    Row({ space: 4 }) {
+      Text(this.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1).id('composer_sheet_title')
+      Button(this.previewing ? '编辑' : '预览', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(44).fontSize(14)
+        .fontColor($r('app.color.text_secondary'))
+        .enabled(this.canPreview)
+        .id('composer_reply_preview').onClick((): void => {
+          if (this.previewing) { this.cancelPreview(true); } else { void this.showPreview(); }
+        })
+      Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+        SymbolGlyph($r('sys.symbol.xmark')).fontSize(17).fontColor([$r('app.color.text_secondary')])
+      }.width(44).height(44).enabled(!this.submitting && !this.picking).accessibilityText('关闭编辑器')
+        .id('composer_sheet_close').onClick((): void => { this.requestClose(); })
+    }.width('100%').height(44)
+  }
+
+  @Builder
+  replyActions() {
+    Divider().color($r('app.color.divider')).strokeWidth(0.5)
+    Row({ space: 8 }) {
+      if (!this.previewing) {
+        Scroll() {
+          Row() {
+            this.toolButton({ symbol: $r('sys.symbol.picture'), label: '选择图片', id: 'composer_add_image',
+              enabled: this.toolsEnabled, selected: false, action: (): void => { void this.chooseAttachment(true); } })
+            this.toolButton({ symbol: $r('sys.symbol.paperclip'), label: '选择附件', id: 'composer_add_attachment',
+              enabled: this.toolsEnabled, selected: false, action: (): void => { void this.chooseAttachment(false); } })
+            this.toolButton({ symbol: $r('sys.symbol.face_smiling'), label: this.showEmoji ? '收起表情' : '插入表情',
+              id: 'composer_show_emoji', enabled: this.toolsEnabled, selected: this.showEmoji,
+              action: (): void => { this.toggleEmoji(); } })
+            Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+              Image($r('app.media.ic_more_horiz')).width(20).height(20).fillColor($r('app.color.text_secondary'))
+                .accessibilityLevel('no')
+            }.width(44).height(44).enabled(this.toolsEnabled).id('composer_format_menu').accessibilityText('排版工具')
+              .bindMenu([
+                { value: '粗体', action: (): void => { this.insert('**内容**'); } },
+                { value: '列表', action: (): void => { this.insert('- 列表项\n- 列表项'); } },
+                { value: '代码块', action: (): void => { this.insert('```\n代码\n```'); } },
+                { value: '链接', action: (): void => { this.insert('[链接文字](https://)'); } }
+              ])
+          }.height(44)
+        }.height(44).layoutWeight(1).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).align(Alignment.Start)
+      } else {
+        Blank()
+      }
+      Button(this.submitting ? '提交中' : this.postId > 0 ? '保存' : '发表回复', { type: ButtonType.Normal })
+        .height(40).fontSize(14).borderRadius(12)
+        .backgroundColor(this.canSubmit ? $r('app.color.accent') : $r('app.color.selected_background'))
+        .fontColor(this.canSubmit ? $r('app.color.on_accent') : $r('app.color.text_secondary')).enabled(this.canSubmit)
+        .onClick(() => { void this.submit(); }).id('composer_submit')
+    }.width('100%')
+  }
+
+  @Builder
   editorContent() {
-    Column({ space: this.presentedAsSheet ? 8 : 12 }) {
+    Column({ space: this.replySheet ? 4 : this.presentedAsSheet ? 8 : 12 }) {
       if (this.creatingTopic) {
         this.topicEditorHeader()
-      } else if (this.presentedAsSheet) {
-        Row({ space: 8 }) {
-          Column({ space: 3 }) {
-            Text(this.title).fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
-              .maxLines(1).id('composer_sheet_title')
-            Text(this.topicTitle || (this.loading ? '正在准备编辑器…' : 'LINUX DO'))
-              .fontSize(12).fontColor($r('app.color.text_secondary')).maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-            SymbolGlyph($r('sys.symbol.xmark')).fontSize(20).fontColor([$r('app.color.text_secondary')])
-          }.width(44).height(44).enabled(!this.submitting && !this.picking).accessibilityText('关闭编辑器')
-            .id('composer_sheet_close').onClick((): void => { this.requestClose(); })
-        }.width('100%').height(48)
+      } else if (this.replySheet) {
+        this.replyHeader()
+        Divider().color($r('app.color.divider')).strokeWidth(0.5)
       } else {
         Text(this.topicTitle).fontSize(16).fontColor($r('app.color.text_secondary')).maxLines(2).width('100%')
       }
-      this.previewModeTabs()
+      if (!this.creatingTopic && !this.replySheet) { this.previewModeTabs() }
       if (this.previewing) {
         this.previewContent()
       } else if (this.creatingTopic) {
-        Scroll() {
-          Column({ space: 8 }) {
-            this.editorFeedback()
-            this.topicFields()
-            TextArea({ text: this.draft, placeholder: '分享你的想法…', controller: this.textAreaController })
-              .fontSize(16).fontColor($r('app.color.text_primary')).placeholderColor($r('app.color.text_secondary'))
-              .backgroundColor(Color.Transparent).borderRadius(0).padding({ top: 10, bottom: 10, left: 0, right: 0 })
-              .height(320).width('100%')
-              .maxLength(65536).enabled(this.permitted && !this.loading && !this.submitting)
-              .onFocus((): void => { this.showEmoji = false; })
-              .onChange((value: string): void => { this.changeDraft(value); }).id('composer_text_area')
-            this.attachmentList()
-            if (this.saveMessage) {
-              Text(this.saveMessage).fontSize(11).fontColor($r('app.color.text_secondary')).width('100%')
-            }
-          }.width('100%').alignItems(HorizontalAlign.Start)
-        }.width('100%').layoutWeight(1).scrollBar(BarState.Auto).align(Alignment.TopStart).id('composer_topic_form')
+        if (this.topicFieldsExpanded || this.error || this.loading) {
+          Scroll() {
+            Column({ space: 4 }) {
+              this.editorFeedback()
+              if (this.topicFieldsExpanded) { this.topicFields() }
+            }.width('100%').alignItems(HorizontalAlign.Start)
+          }.width('100%').constraintSize({ maxHeight: '38%' }).align(Alignment.TopStart).id('composer_topic_form')
+        } else {
+          Button(this.newTopicTitle.trim() || '标题、分类和标签', { buttonStyle: ButtonStyleMode.TEXTUAL })
+            .height(40).width('100%').labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .accessibilityText('编辑标题、分类和标签').id('composer_expand_fields')
+            .onClick((): void => { this.textAreaController?.stopEditing(); this.topicFieldsExpanded = true; })
+        }
+        TextArea({ text: this.draft, placeholder: '分享你的想法…', controller: this.textAreaController })
+          .fontSize(16).fontColor($r('app.color.text_primary')).placeholderColor($r('app.color.text_secondary'))
+          .backgroundColor(Color.Transparent).borderRadius(0).padding({ top: 8, bottom: 8, left: 0, right: 0 })
+          .layoutWeight(1).width('100%').maxLength(65536).enabled(this.permitted && !this.loading && !this.submitting)
+          .onFocus((): void => { this.showEmoji = false; this.topicFieldsExpanded = false; })
+          .onChange((value: string): void => { this.changeDraft(value); }).id('composer_text_area')
+        this.attachmentList()
+        if (this.saveMessage) { Text(this.saveMessage).fontSize(11).fontColor($r('app.color.text_secondary')).width('100%') }
       } else {
         this.editorFeedback()
-        TextArea({ text: this.draft, placeholder: '写下你的回复…\n支持 Markdown 格式', controller: this.textAreaController })
+        TextArea({ text: this.draft, placeholder: '写下你的回复…', controller: this.textAreaController })
           .fontSize(16).fontColor($r('app.color.text_primary')).placeholderColor($r('app.color.text_secondary'))
-          .backgroundColor($r('app.color.surface')).borderRadius(16).padding(12).layoutWeight(1).width('100%')
+          .backgroundColor(this.replySheet ? Color.Transparent : $r('app.color.surface')).borderRadius(this.replySheet ? 0 : 16)
+          .padding(this.replySheet ? 6 : 12)
+          .layoutWeight(1).width('100%')
           .maxLength(65536).enabled(this.permitted && !this.loading && !this.submitting)
+          .onFocus((): void => { this.showEmoji = false; })
           .onChange((value: string): void => { this.changeDraft(value); }).id('composer_text_area')
         this.attachmentList()
       }
-      if (!this.previewing && this.showEmoji) { this.emojiPalette() }
+      if (!this.previewing && this.showEmoji && (!this.replySheet || !this.keyboardVisible)) { this.emojiPalette() }
       if (this.creatingTopic) { Divider().color($r('app.color.divider')).strokeWidth(0.5) }
-      if (!this.previewing) {
-      Scroll() {
-        Row({ space: 4 }) {
-          this.toolButton({ symbol: $r('sys.symbol.picture'), label: '选择图片', id: 'composer_add_image',
-            enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: false,
-            action: (): void => { void this.chooseAttachment(true); } })
-          this.toolButton({ symbol: $r('sys.symbol.paperclip'), label: '选择附件', id: 'composer_add_attachment',
-            enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: false,
-            action: (): void => { void this.chooseAttachment(false); } })
-          this.toolButton({ symbol: $r('sys.symbol.face_smiling'), label: this.showEmoji ? '收起表情' : '插入表情', id: 'composer_show_emoji',
-            enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: this.showEmoji,
-            action: (): void => { this.toggleEmoji(); } })
-          this.toolButton({ symbol: $r('sys.symbol.bold'), label: '插入粗体', id: 'composer_insert_bold',
-            enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: false,
-            action: (): void => { this.insert('**内容**'); } })
-          this.toolButton({ symbol: $r('sys.symbol.list_bullet'), label: '插入列表', id: 'composer_insert_list',
-            enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: false,
-            action: (): void => { this.insert('- 列表项\n- 列表项'); } })
-          this.toolButton({ symbol: $r('sys.symbol.doc_text'), label: '插入代码块', id: 'composer_insert_code',
-            enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: false,
-            action: (): void => { this.insert('```\n代码\n```'); } })
-          this.toolButton({ symbol: $r('sys.symbol.link'), label: '插入链接', id: 'composer_insert_link',
-            enabled: this.permitted && !this.loading && !this.submitting && !this.picking, selected: false,
-            action: (): void => { this.insert('[链接文字](https://)'); } })
-          if (this.creatingTopic) {
-            Text(`${this.draft.length} 字`).fontSize(11).fontColor($r('app.color.text_secondary'))
-              .width(72).textAlign(TextAlign.End).maxLines(1)
-          }
-        }.height(48)
-      }.width('100%').height(48).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-      }
-      if (!this.creatingTopic) {
-        Row() {
-        Text(this.submitting ? '正在提交…' : `${this.draft.length} 字${this.saveMessage ? ` · ${this.saveMessage}` : ''}`)
-          .fontSize(11).fontColor($r('app.color.text_secondary')).layoutWeight(1).maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Button(this.postId > 0 ? '保存修改' : '发表回复', { type: ButtonType.Capsule }).height(48).fontSize(15)
-          .backgroundColor($r('app.color.accent')).fontColor($r('app.color.on_accent')).enabled(this.canSubmit)
-          .onClick(() => { void this.submit(); }).id('composer_submit')
+      if (!this.previewing && !this.replySheet) { this.editTools() }
+      if (this.replySheet) {
+        this.replyActions()
+      } else if (!this.creatingTopic) {
+        Row({ space: 8 }) {
+          Text(this.submitting ? '正在提交…' : `${this.draft.length} 字${this.saveMessage ? ` · ${this.saveMessage}` : ''}`)
+            .fontSize(11).fontColor($r('app.color.text_secondary')).layoutWeight(1).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Button(this.postId > 0 ? '保存修改' : '发表回复', { type: ButtonType.Capsule })
+            .height(48).fontSize(15)
+            .backgroundColor($r('app.color.accent')).fontColor($r('app.color.on_accent')).enabled(this.canSubmit)
+            .onClick(() => { void this.submit(); }).id('composer_submit')
         }.width('100%').padding({ top: 2, bottom: 2 }).systemMaterial(materialFor(this.appearance))
       }
-    }.width('100%').height('100%').padding({ left: 18, right: 18, top: this.presentedAsSheet ? 4 : 16,
-      bottom: 12 + (this.presentedAsSheet ? this.bottomInset : 0) })
+    }.width('100%').height('100%').padding({ left: this.replySheet ? 16 : 18, right: this.replySheet ? 16 : 18,
+      top: this.replySheet ? 0 : this.presentedAsSheet ? 4 : 16,
+      bottom: (this.replySheet ? 8 : 12) + (this.presentedAsSheet ? this.bottomInset : 0) })
   }
 
   build() {
     if (this.presentedAsSheet) {
       Column() { this.editorContent() }
-        .width('100%').height('100%').backgroundColor(this.creatingTopic ? $r('app.color.surface') : $r('app.color.page_background'))
+        .width('100%').height('100%').backgroundColor($r('app.color.surface'))
         .onAppear((): void => { this.presentationShown(); })
         .onDisAppear((): void => { this.presentationHidden(); })
     } else {

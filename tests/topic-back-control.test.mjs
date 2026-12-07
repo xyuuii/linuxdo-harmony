@@ -76,20 +76,6 @@ test('unified reader controls remain expanded for both accessibility preferences
   }
 });
 
-test('the persistent bookmark targets the real first post even when a later floor is being read', () => {
-  const { reader } = runtime();
-  const first = { id: 7, postNumber: 1 };
-  reader.posts = [{ id: 91, postNumber: 33 }, first, { id: 21, postNumber: 5 }];
-  reader.currentNumber = 33;
-  const bookmarked = [];
-  reader.bookmark = post => { bookmarked.push(post); };
-  reader.bookmarkPrimaryPost();
-  assert.deepEqual(bookmarked, [first]);
-  reader.posts = [{ id: 91, postNumber: 33 }];
-  reader.bookmarkPrimaryPost();
-  assert.equal(bookmarked.length, 1, 'Missing first-post data must not silently bookmark the current reply.');
-});
-
 test('manual collapse dismisses floor navigation and resets scroll accumulation before reopening', () => {
   const { reader } = runtime();
   reader.showJump = true;

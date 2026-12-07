@@ -42,6 +42,7 @@ export interface PostActionSummaryWire { id?: number; can_act?: boolean; acted?:
 export interface PostStreamWire { posts?: PostWire[]; stream?: number[]; }
 export interface TopicDetailsWire { can_create_post?: boolean; notification_level?: number; }
 export interface TopicDetailWire {
+  bookmarks?: BookmarkWire[];
   id?: number; title?: string; category_id?: number; post_stream?: PostStreamWire; valid_reactions?: string[];
   tags?: Array<string | TagWire>; posts_count?: number; reply_count?: number; highest_post_number?: number;
   closed?: boolean; archived?: boolean; details?: TopicDetailsWire;
@@ -93,6 +94,7 @@ export interface ActionWire { post_id?: number; topic_id?: number; post_number?:
   excerpt?: string; action_type?: number; created_at?: string; }
 export interface ActionsResponseWire { user_actions?: ActionWire[]; }
 export interface BookmarkWire {
+  bookmarkable_id?: number;
   id?: number; topic_id?: number; linked_post_number?: number; last_read_post_number?: number; highest_post_number?: number;
   title?: string; fancy_title?: string; excerpt?: string; name?: string; created_at?: string; bookmarkable_type?: string;
   deleted?: boolean; hidden?: boolean; user?: UserWire;
@@ -191,7 +193,8 @@ export function postFromWire(value: PostWire): Post {
     displayName: displayName,
     version: Number.isSafeInteger(value.version) && (value.version ?? 0) > 0 ? value.version : undefined,
     canViewEditHistory: typeof value.can_view_edit_history === 'boolean' ? value.can_view_edit_history : undefined,
-    bookmarked: typeof value.bookmarked === 'boolean' ? value.bookmarked : undefined,
+    bookmarked: typeof value.bookmarked === 'boolean' ? value.bookmarked :
+      Number.isSafeInteger(value.bookmark_id) && (value.bookmark_id ?? 0) > 0 ? true : undefined,
     bookmarkId: value.bookmarked !== false && Number.isSafeInteger(value.bookmark_id) &&
       (value.bookmark_id ?? 0) > 0 ? value.bookmark_id : undefined,
     avatarUrl: avatarUrlOf(template, 144, text(value.animated_avatar)), postNumber: numberValue(value.post_number), createdAt: text(value.created_at),
@@ -217,6 +220,18 @@ export function detailFromWire(value: TopicDetailWire): TopicDetail {
   const archived: boolean = bool(value.archived);
   const canCreatePost: boolean = value.details ? bool(value.details.can_create_post) : false;
   const stream: PostStream = streamFromWire(value.post_stream);
+  const bookmarks: BookmarkWire[] = list(value.bookmarks).filter((entry: BookmarkWire): boolean =>
+    entry !== null && Number.isSafeInteger(entry.id) && (entry.id ?? 0) > 0);
+  const topicBookmark: BookmarkWire | undefined = bookmarks.find((entry: BookmarkWire): boolean =>
+    entry.bookmarkable_type === 'Topic' && entry.bookmarkable_id === value.id);
+  for (const bookmark of bookmarks) {
+    if (bookmark.bookmarkable_type !== 'Post') { continue; }
+    const post: Post | undefined = stream.posts.find((item: Post): boolean => item.id === bookmark.bookmarkable_id);
+    if (post !== undefined && post.bookmarked !== false && !post.bookmarkId) {
+      post.bookmarked = true;
+      post.bookmarkId = bookmark.id;
+    }
+  }
   const tags: string[] = [];
   list(value.tags).forEach((tag: string | TagWire): void => {
     const name: string = typeof tag === 'string' ? tag :
@@ -229,7 +244,7 @@ export function detailFromWire(value: TopicDetailWire): TopicDetail {
     // Discourse reply_count counts explicit reply_to_post_number relationships, not all topic replies.
     // posts_count includes the original post; the full stream is the compatible missing-field fallback.
     tags: tags, replyCount: Math.max(0, numberValue(value.posts_count, stream.stream.length) - 1),
-    highestPostNumber: highestPostNumber,
+    highestPostNumber: highestPostNumber, topicBookmarkId: topicBookmark?.id,
     postStream: stream, validReactions: list(value.valid_reactions)
       .filter((reaction: string): boolean => typeof reaction === 'string'),
     closed: closed, archived: archived, details: { canCreatePost: canCreatePost,

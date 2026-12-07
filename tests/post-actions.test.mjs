@@ -108,7 +108,7 @@ const mergeEnd = pageSource.indexOf('  private reveal(', mergeStart);
 assert.ok(helpersStart >= 0 && helpersEnd > helpersStart && actionsStart >= 0 && actionsEnd > actionsStart && mergeEnd > mergeStart);
 
 class ForumApiError extends Error { constructor(kind, message) { super(message); this.kind = kind; } }
-function readerActions({ create = async () => 81, remove = async () => {}, copy = async () => {}, share = async () => {},
+function readerActions({ create = async () => 81, remove = async () => {}, readPosts = async () => [], copy = async () => {}, share = async () => {},
   readRaw = async () => 'Fixture raw' } = {}) {
   const calls = [];
   const messages = [];
@@ -118,7 +118,8 @@ function readerActions({ create = async () => 81, remove = async () => {}, copy 
   const exports = compile(pageSource.slice(helpersStart, helpersEnd) + '\nexport class PostActionsHarness {\n' +
     pageSource.slice(actionsStart, actionsEnd) + pageSource.slice(mergeStart, mergeEnd) + '\n}', {
     forumApi: {
-      async createPostBookmark(...args) { calls.push(['create', ...args]); return create(...args); },
+      async createBookmark(...args) { calls.push(['create', ...args]); return create(...args); },
+      async fetchPosts(...args) { calls.push(['read', ...args]); return readPosts(...args); },
       async deleteBookmark(...args) { calls.push(['delete', ...args]); return remove(...args); },
       async fetchPostRaw(...args) { calls.push(['raw', ...args]); return readRaw(...args); }
     },
@@ -131,7 +132,7 @@ function readerActions({ create = async () => 81, remove = async () => {}, copy 
   const mergeProduction = page.mergePosts.bind(page);
   Object.assign(page, { topicId: 42, topic: { title: 'Fixture topic', canReply: true }, generation: 4, writeBusy: false,
     hidden: false, error: '', posts: [], rebuild: () => {}, signedIn: () => true, syncReadingContext: () => {},
-    session: { user: { id: 7 } }, onQuote: (...args) => { quotes.push(args); },
+    session: { user: { id: 7 }, bookmarksRevision: 0 }, onQuote: (...args) => { quotes.push(args); },
     startWrite: () => token, endWrite: () => { page.writeBusy = false; },
     mergePosts: posts => merged.push(...posts), getUIContext: () => ({
       getHostContext: () => ({ id: 'fixture-ability' }),
@@ -142,12 +143,36 @@ function readerActions({ create = async () => 81, remove = async () => {}, copy 
 
 const basePost = { id: 71, topicId: 42, postNumber: 7, boosts: [] };
 
+test('topic bookmark works from a later floor without changing a floor bookmark', async () => {
+  const { page, calls, merged } = readerActions();
+  page.posts = [basePost];
+  await page.bookmark();
+  assert.deepEqual(calls[0].slice(0, 3), ['create', 'Topic', 42]);
+  assert.equal(page.topicBookmarkId, 81);
+  await page.bookmark();
+  assert.deepEqual(calls[1].slice(0, 2), ['delete', 81]);
+  assert.equal(page.topicBookmarkId, 0);
+  assert.equal(page.session.bookmarksRevision, 2);
+  assert.deepEqual(merged, []);
+});
+
+test('missing post bookmark ID is recovered from the same floor before one deletion', async () => {
+  const { page, calls } = readerActions({ readPosts: async () => [
+    { ...basePost, id: 90, bookmarked: true, bookmarkId: 27 },
+    { ...basePost, bookmarked: true, bookmarkId: 65 }
+  ] });
+  await page.bookmark({ ...basePost, bookmarked: true });
+  assert.deepEqual(calls.map(call => call[0]), ['read', 'delete']);
+  assert.deepEqual(calls[0].slice(1, 3), [42, [71]]);
+  assert.equal(calls[1][1], 65);
+});
+
 test('reader bookmark controls commit only confirmed receipts and delete by bookmark ID instead of post ID', async () => {
   const create = readerActions();
   await create.page.bookmark(basePost);
   assert.deepEqual(create.messages, ['已收藏']);
   assert.equal(create.merged[0].bookmarked, true); assert.equal(create.merged[0].bookmarkId, 81);
-  assert.deepEqual(create.calls[0].slice(0, 2), ['create', 71]);
+  assert.deepEqual(create.calls[0].slice(0, 3), ['create', 'Post', 71]);
   const remove = readerActions();
   await remove.page.bookmark({ ...basePost, bookmarked: true, bookmarkId: 81 });
   assert.deepEqual(remove.messages, ['已取消收藏']);
@@ -162,7 +187,7 @@ test('unconfirmed bookmarks keep the old state and actionable error without repl
   assert.equal(fixture.calls.length, 1); assert.equal(fixture.merged.length, 0); assert.equal(fixture.page.writeBusy, false);
   const missing = readerActions();
   await missing.page.bookmark({ ...basePost, bookmarked: true });
-  assert.equal(missing.calls.length, 0); assert.equal(missing.merged.length, 0);
+  assert.deepEqual(missing.calls.map(call => call[0]), ['read']); assert.equal(missing.merged.length, 0);
   assert.match(missing.messages[0], /刷新帖子/);
 });
 

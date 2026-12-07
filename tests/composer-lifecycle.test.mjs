@@ -96,7 +96,7 @@ function runtime({ delayedGet = false, creatingTopic = false, savedDraft } = {})
   };
   const { ComposerPage } = load(plainComposer, {
     forumSession: session, loadAppearanceSettings: () => ({}), ...cancellation, ...draftRepository, localDraftAttachments: new Map(),
-    forumApi: api,
+    forumApi: api, $r: name => name,
     preferences: { async getPreferences() { return store; } },
     fileIo: { open: forbidden }, picker: { DocumentViewPicker: forbidden },
     photoAccessHelper: { PhotoViewPicker: forbidden },
@@ -161,6 +161,8 @@ test('discard-close removes a loaded draft without recreating it during sheet cl
   await settle();
   state.page.requestClose();
   assert.equal(state.dialogs.length, 1);
+  assert.equal(state.dialogs[0].title, '保存草稿？');
+  assert.equal(state.dialogs[0].secondaryButton.fontColor, 'app.color.error');
   state.dialogs[0].secondaryButton.action();
   await settle();
   assert.equal(state.done.length, 1);
@@ -168,6 +170,18 @@ test('discard-close removes a loaded draft without recreating it during sheet cl
   assert.deepEqual(state.puts, [], 'Disappear cleanup must not write back a discarded draft.');
   assert.equal(state.page.discardedDraft, true);
   assert.equal(state.page.draftLoaded, false);
+});
+
+test('reply preview activates after the draft loads and remains closable while generating the preview', async () => {
+  const { page } = runtime();
+  assert.equal(page.canPreview, false);
+  page.presentationShown();
+  assert.equal(page.canPreview, false);
+  await settle();
+  assert.equal(page.canPreview, true);
+  page.previewing = true;
+  page.previewBusy = true;
+  assert.equal(page.canPreview, true);
 });
 
 test('successful submission can close while busy without cancelling its receipt or saving an empty draft', async () => {

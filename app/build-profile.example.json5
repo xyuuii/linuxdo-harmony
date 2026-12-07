@@ -7,12 +7,19 @@
       "compatibleSdkVersion": "26.0.0",
       "runtimeOS": "HarmonyOS",
       "buildOption": { "strictMode": { "caseSensitiveCheck": true, "useNormalizedOHMUrl": true } }
+    }, {
+      "name": "appgallery",
+      "bundleName": "com.xyuuii.linuxdo",
+      "targetSdkVersion": "26.0.0",
+      "compatibleSdkVersion": "26.0.0",
+      "runtimeOS": "HarmonyOS",
+      "buildOption": { "strictMode": { "caseSensitiveCheck": true, "useNormalizedOHMUrl": true } }
     }],
     "buildModeSet": [{ "name": "debug" }, { "name": "release" }]
   },
   "modules": [{
     "name": "entry",
     "srcPath": "./entry",
-    "targets": [{ "name": "default", "applyToProducts": ["default"] }]
+    "targets": [{ "name": "default", "applyToProducts": ["default", "appgallery"] }]
   }]
 }

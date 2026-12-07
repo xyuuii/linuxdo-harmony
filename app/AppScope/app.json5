@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.xyuuii.linuxdo.harmony",
     "vendor": "xyuuii",
-    "versionCode": 401,
-    "versionName": "0.4.1",
+    "versionCode": 403,
+    "versionName": "0.4.3",
     "icon": "$media:layered_image",
     "label": "$string:app_name"
   }

@@ -6,6 +6,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AppearanceSettings, loadAppearanceSettings } from '../models/AppearanceSettings';
 import { Category, ProfileSection } from '../models/ForumModels';
 import { forumSession } from '../models/ForumSession';
+import { forumDns, ForumDnsSettings } from '../services/DnsSettings';
 import { forumApi, BrowserRequest, RequestCancellation, BrowserResponse } from '../services/ForumApi';
 import { BrowserTransportAdapter } from '../services/BrowserTransportAdapter';
 import { allowedLoginNavigation, loginOrigin, loginPageTitle } from '../services/AuthNavigation';
@@ -61,6 +62,7 @@ struct Index {
   @Local currentIndex: number = 0;
   @Local paths: NavPathStack = new NavPathStack();
   @Local dataVersion: number = 0;
+  @Local dns: ForumDnsSettings = forumDns;
   @Local draftsRevision: number = 0;
   @Local latestRefreshSignal: number = 0;
   @Local showBrowser: boolean = false;
@@ -151,6 +153,16 @@ struct Index {
 
   @Monitor('appearance.themeMode')
   themeChanged(): void { this.applyTheme(); }
+
+  @Monitor('dns.endpoint')
+  dnsEndpointChanged(): void {
+    if (this.paths.getAllPathName().slice(-1)[0] !== 'connection-probe') { this.refreshAfterDnsChange(); }
+  }
+
+  private refreshAfterDnsChange(): void {
+    this.dataVersion++;
+    if (!this.showBrowser && !this.showAuthPopup) { void forumSession.refresh(); }
+  }
 
   private applyTheme(): void {
     try {
@@ -274,6 +286,7 @@ struct Index {
     if (this.composerRoute !== undefined) {
       ComposerPage({ presentedAsSheet: true, dismissSignal: this.composerDismissSignal,
         creatingTopic: this.composerRoute.creatingTopic,
+        keyboardVisible: this.keyboardVisible,
         bottomInset: this.keyboardVisible ? 0 : this.bottomInset,
         topicId: this.composerRoute.topicId, replyTo: this.composerRoute.replyTo, postId: this.composerRoute.postId,
         initialQuote: this.composerRoute.quoteText,
@@ -512,7 +525,8 @@ struct Index {
       AboutPage({ topInset: this.topInset, bottomInset: this.bottomInset, onVerify: (): void => { this.openBrowser(); },
         onConnectionProbe: (): void => { this.pushRoute('connection-probe', new ForumRoute()); } })
     } else if (name === 'connection-probe') {
-      ConnectionProbePage({ topInset: this.topInset, bottomInset: this.bottomInset })
+      ConnectionProbePage({ topInset: this.topInset, bottomInset: this.bottomInset,
+        onDnsChanged: (): void => { this.refreshAfterDnsChange(); } })
     }
   }
 
@@ -538,7 +552,7 @@ struct Index {
       HdsNavigation(this.paths) {
         HdsTabs({ controller: this.controller, index: this.currentIndex }) {
           TabContent() {
-            HomeTopicFeed({ appearance: this.appearance, reloadSignal: this.dataVersion + forumSession.revision,
+            HomeTopicFeed({ appearance: this.appearance, reloadSignal: this.dataVersion,
               ownerId: forumSession.user?.id ?? 0,
               barsCollapsed: this.navigationCollapsed,
               refreshTopSignal: this.latestRefreshSignal,
@@ -622,11 +636,11 @@ struct Index {
         .navDestination(this.destination).backgroundColor($r('app.color.page_background'))
         .onNavBarStateChange((visible: boolean): void => { this.rootVisibilityChanged(visible); })
         .bindSheet(this.showComposer, this.replyEditor, {
-          detents: this.composerRoute?.creatingTopic ? [SheetSize.LARGE] : ['50%', '85%'],
-          detentSelection: this.composerRoute?.creatingTopic ? SheetSize.LARGE : this.keyboardVisible ? '85%' : '50%',
+          detents: this.composerRoute?.creatingTopic ? [SheetSize.LARGE] : ['44%', SheetSize.LARGE],
+          detentSelection: this.composerRoute?.creatingTopic || this.keyboardVisible ? SheetSize.LARGE : '44%',
           preferType: SheetType.BOTTOM, dragBar: !this.composerRoute?.creatingTopic, showClose: false,
           enableOutsideInteractive: false,
-          backgroundColor: this.composerRoute?.creatingTopic ? $r('app.color.surface') : $r('app.color.page_background'),
+          backgroundColor: $r('app.color.surface'),
           blurStyle: this.appearance.effectLevel === 0 || this.appearance.highContrast ? BlurStyle.NONE : BlurStyle.COMPONENT_THIN,
           keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY,
           onWillDismiss: (_action: DismissSheetAction): void => { this.requestComposerDismiss(); },

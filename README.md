@@ -44,6 +44,10 @@
 
 试验包的网络适用范围见 [ECH 说明](experiments/ech-probe/README.md)；不保证所有网络直连或长期免验证。
 
+开发中的 0.4.3 首次打开会实测内置 DoH 并自动选择。在“我的 → 关于与连接诊断 → 连接设置与检测”可查看当前线路、重新测速、指定内置或自定义 DoH，也可切回系统 DNS。已保存的手动选择在升级后继续生效。
+
+华为支持测试用户从应用市场或 AppTest 通过邀请链接安装。本项目当前公开提供的是上面的 0.4.1 调试包。[华为邀请测试说明](https://developer.huawei.com/consumer/cn/doc/App/agc-help-invite-test-overview-0000002287701773/)
+
 ## 日常功能
 
 | 场景 | 可以做什么 |

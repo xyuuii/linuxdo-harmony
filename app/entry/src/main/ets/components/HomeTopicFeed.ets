@@ -35,6 +35,7 @@ export struct HomeTopicFeed {
   @Local filterIndex: number = 0;
   @Local targetIndex: number = 0;
   @Local mounted: boolean = false;
+  @Local firstPageReady: boolean = false;
   @Local headerHeight: number = 146;
   @Local selectedCategoryId: number = 0;
   @Local selectedCategoryName: string = '';
@@ -75,6 +76,7 @@ export struct HomeTopicFeed {
   accountChanged(): void {
     // Taxonomy can contain account-only categories and tags; do not retain
     // their names or request scope after logout or an account switch.
+    this.firstPageReady = false;
     this.showTaxonomy = false;
     this.selectedCategoryId = 0; this.selectedCategoryName = ''; this.selectedTag = '';
   }
@@ -93,7 +95,8 @@ export struct HomeTopicFeed {
   }
 
   private shouldPrefetch(index: number): boolean {
-    return this.mounted && this.active && (Math.abs(index - this.filterIndex) <= 1 || index === this.targetIndex);
+    return this.mounted && this.active && (index === this.filterIndex || index === this.targetIndex ||
+      (this.firstPageReady && Math.abs(index - this.filterIndex) === 1));
   }
 
   private selectFilter(index: number): void {
@@ -231,7 +234,10 @@ export struct HomeTopicFeed {
             prefetch: this.shouldPrefetch(page.index), appearance: this.appearance,
             browseCategoryId: this.selectedCategoryId, tagName: this.selectedTag,
             sortOrder: this.sortValues[this.sortIndex], topPeriod: this.periodValues[this.periodIndex],
-            reloadSignal: this.reloadSignal, refreshTopSignal: page.refreshSignal,
+            reloadSignal: this.reloadSignal, ownerId: this.ownerId, refreshTopSignal: page.refreshSignal,
+            onFirstPageLoaded: (): void => {
+              if (page.index === this.filterIndex || page.index === this.targetIndex) { this.firstPageReady = true; }
+            },
             listScroller: page.scroller, topInset: this.contentTopInset, bottomInset: this.bottomInset, immersiveTop: true,
             onReadScroll: (offset: number, state: ScrollState, source: ScrollSource): void => {
               this.readPageScroll(page, offset, state, source);

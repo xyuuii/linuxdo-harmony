@@ -156,6 +156,30 @@ test('permissions, expired logins, rate limits and uncertain writes never start 
   assert.equal(rt.calls.length, 1);
 });
 
+test('a configured DoH can recover a native TLS failure with a verified same-origin ArkWeb read, even for a guest', async () => {
+  for (const kind of [Kind.Network, Kind.Timeout, Kind.VerificationRequired]) {
+    const rt = runtime(async spec => {
+      spec.hasStoredCookies = false;
+      throw new ForumApiError(kind, 0, 'native transport failed');
+    });
+    rt.api.dnsEndpoint = 'https://dns.example/query';
+    let recoveries = 0;
+    rt.api.registerBrowserRecovery(async () => { recoveries++; return true; });
+    assert.equal(await rt.request(), '{"restored":true}');
+    assert.equal(recoveries, 1);
+    assert.equal(rt.browserCalls.length, 1);
+  }
+});
+
+test('a plain native network failure with system DNS remains a network failure and no write is retried', async () => {
+  const rt = runtime(async () => { throw new ForumApiError(Kind.Network, 0, 'native transport failed'); });
+  rt.api.registerBrowserRecovery(() => assert.fail('Unexpected automatic recovery'));
+  await assert.rejects(rt.request(), { kind: Kind.Network });
+  rt.api.dnsEndpoint = 'https://dns.example/query';
+  await assert.rejects(rt.request('POST'), { kind: Kind.Network });
+  assert.equal(rt.browserCalls.length, 0);
+});
+
 test('native session-cookie rotations and revocations flush promptly without changing a successful write receipt', async () => {
   for (const cookie of ['_t=fixture; Secure; HttpOnly', '_t=; Max-Age=0; Secure', 'cf_clearance=fixture; Secure']) {
     for (const diskFails of [false, true]) {

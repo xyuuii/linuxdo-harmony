@@ -29,7 +29,7 @@ export struct AboutPage {
             }.alignItems(HorizontalAlign.Start).layoutWeight(1)
           }.width('100%')
           Column({ space: 14 }) {
-            Text('版本 0.4.1 · 本地开发版本').fontColor($r('app.color.text_primary'))
+            Text('版本 0.4.3').fontColor($r('app.color.text_primary'))
             Text(`登录状态：${forumSession.user !== undefined ? forumSession.user.username : '未登录'}`)
               .fontSize(14).fontColor($r('app.color.text_secondary'))
             Text(`沉浸材质：${materialSupported() ? '设备支持' : '使用清晰样式'}`)
@@ -46,7 +46,7 @@ export struct AboutPage {
             .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent')).onClick(() => { this.onVerify(); })
           Button('查看参考项目', { type: ButtonType.Capsule }).height(48).width('100%')
             .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent')).onClick(() => { this.openSource(); })
-          Button('检测连接能力', { type: ButtonType.Capsule }).height(48).width('100%')
+          Button('连接设置与检测', { type: ButtonType.Capsule }).height(48).width('100%')
             .backgroundColor($r('app.color.surface')).fontColor($r('app.color.accent'))
             .onClick(() => { this.onConnectionProbe(); }).id('open_connection_probe')
           Text('行为与接口参考 xuemk/linuxdo-android，界面与平台能力以 ArkTS 和 ArkUI 原生实现。')

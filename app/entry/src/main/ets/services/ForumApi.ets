@@ -85,6 +85,7 @@ export type BrowserCookTransport = (raw: string, cancellation: RequestCancellati
 export type BrowserSessionRecovery = (cancellation: RequestCancellation) => Promise<boolean>;
 type ResponseHeaderValue = string | string[];
 interface RequestSpec { path: string; method: http.RequestMethod; body?: string; csrf?: string; requiresForeground?: boolean;
+  hasStoredCookies?: boolean;
   multipart?: http.MultiFormData[]; cancellation?: RequestCancellation; }
 interface PasswordLoginBody { login: string; password: string; second_factor_method: number; second_factor_token?: string; }
 interface EmailLoginBody { login: string; }
@@ -96,7 +97,7 @@ interface RawPostBody { raw: string; }
 interface TopicReadTimingsBody { topic_id: number; topic_time: number; timings: Record<string, number>; }
 interface EditPostBody { post: RawPostBody; }
 interface IdBody { id: number; }
-interface BookmarkPostBody { bookmarkable_id: number; bookmarkable_type: string; }
+interface BookmarkBody { bookmarkable_id: number; bookmarkable_type: string; }
 interface BookmarkMutationWire { id?: number; success?: string | boolean; errors?: string[]; }
 interface TopicNotificationBody { notification_level: number; }
 interface PostFlagBody { id: number; post_action_type_id: number; message: string; }
@@ -137,6 +138,13 @@ export function emojiImageUrl(value: string): string {
 }
 
 export class ForumApi {
+  dnsEndpoint: string = '';
+
+  withDns(options: http.HttpRequestOptions): http.HttpRequestOptions {
+    if (this.dnsEndpoint) { options.dnsOverHttps = this.dnsEndpoint; }
+    return options;
+  }
+
   private directoryTagsCache: DirectoryTag[] | undefined = undefined;
   private directoryTagsLoadedAt: number = 0;
   private categoryCache: Category[] | undefined = undefined;
@@ -348,6 +356,7 @@ export class ForumApi {
       'Content-Type': spec.multipart ? 'multipart/form-data' : 'application/json; charset=utf-8'
     };
     if (cookies.length > 0) { headers['Cookie'] = cookies; }
+    spec.hasStoredCookies = cookies.length > 0;
     if (spec.csrf) { headers['X-CSRF-Token'] = spec.csrf; headers['Origin'] = FORUM_ORIGIN; }
     const ua: string = this.getUserAgent();
     if (ua.length > 0) { headers['User-Agent'] = ua; }
@@ -382,7 +391,7 @@ export class ForumApi {
           // NetStack rejects extraData='' before sending. Omit it for bodyless mutations.
           if (spec.body !== undefined && spec.body.length > 0) { options.extraData = spec.body; }
           if (spec.multipart !== undefined) { options.multiFormDataList = spec.multipart; }
-          request.request(url, options).then((value: http.HttpResponse): void => {
+          request.request(url, this.withDns(options)).then((value: http.HttpResponse): void => {
             if (!settled) { settled = true; resolve(value); }
           }).catch((error: BusinessError): void => {
             if (settled) { return; }
@@ -414,6 +423,7 @@ export class ForumApi {
           if (cookie.trim().length > 0) { webview.WebCookieManager.configCookieSync(url, cookie.trim(), false, true); }
         }
         if (values.some((cookie: string): boolean => /^\s*(?:_t|_forum_session|cf_clearance)=/.test(cookie))) {
+          spec.hasStoredCookies = true;
           // ArkWeb normally flushes every 30 seconds; persist important rotations before a quick app exit.
           try { await webview.WebCookieManager.saveCookieAsync(); }
           catch { /* Persistence failure must not turn a completed write into a retryable failure. */ }
@@ -478,7 +488,14 @@ export class ForumApi {
           throw new ForumApiError(reading ? ForumErrorKind.Network : ForumErrorKind.UnknownResult, 0,
             reading ? '社区请求未完成，请稍后重试' : '提交结果未确认，请刷新后检查，避免重复提交');
         }
-        if (error.kind !== ForumErrorKind.VerificationRequired || spec.method !== http.RequestMethod.GET) { throw error; }
+        if (spec.method !== http.RequestMethod.GET) { throw error; }
+        // A resolver can work in ArkWeb with encrypted ClientHello but fail in NetworkKit.
+        const verification: boolean = error.kind === ForumErrorKind.VerificationRequired;
+        const dohRecovery: boolean = !!this.dnsEndpoint &&
+          (verification || error.kind === ForumErrorKind.Network || error.kind === ForumErrorKind.Timeout);
+        if (!verification && !dohRecovery) { throw error; }
+        if (!dohRecovery && spec.hasStoredCookies === false && !this.browserTransportEnabled &&
+          this.recoveryTask === undefined) { throw error; }
         // Another read may have restored this context while the old response was still in flight.
         if ((!this.browserTransportEnabled || this.recoveryVersion === recoveredBeforeRequest) &&
           !await this.recoverReadSession(cancellation)) { throw error; }
@@ -939,9 +956,9 @@ export class ForumApi {
         0, serverValidationMessage(raw) || '通知设置结果未确认，请重新打开话题核对');
     }
   }
-  async createPostBookmark(postId: number, cancellation?: RequestCancellation): Promise<number> {
-    validateId(postId);
-    const body: BookmarkPostBody = { bookmarkable_id: postId, bookmarkable_type: 'Post' };
+  async createBookmark(type: 'Post' | 'Topic', targetId: number, cancellation?: RequestCancellation): Promise<number> {
+    validateId(targetId);
+    const body: BookmarkBody = { bookmarkable_id: targetId, bookmarkable_type: type };
     const raw: string = await this.mutate('/bookmarks.json', http.RequestMethod.POST, JSON.stringify(body), cancellation);
     let response: BookmarkMutationWire;
     try { response = decodeObject<BookmarkMutationWire>(raw); }

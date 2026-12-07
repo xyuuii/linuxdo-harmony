@@ -46,6 +46,11 @@ function startupRuntime(getWindow) {
     '@kit.PerformanceAnalysisKit': { hilog },
     '@kit.ArkUI': { window: {} },
     '@kit.BasicServicesKit': {},
+    '../services/DnsSettings': {
+      restoreForumDns() { calls.push(['restoreForumDns']); },
+      refreshAutomaticDns() { calls.push(['refreshAutomaticDns']); return new Promise(() => {}); },
+      cancelAutomaticDns() { calls.push(['cancelAutomaticDns']); }
+    },
     '../services/HandednessState': { handednessState: { start() {}, stop() {} } },
     '../models/ForumSession': { forumSession: { foreground: false } },
     '../services/ForumApi': { forumApi: { setForeground() {} } }
@@ -77,6 +82,17 @@ function assertSafeFallback(logs, expectedCode) {
   assert.ok(!JSON.stringify(logs).includes('fixture-private-window-details'),
     'Exception text, paths or native response details must not enter startup logs.');
 }
+
+test('DNS restores at creation and background resolver selection never holds up the first page', async () => {
+  const { ability, stage, calls, loaded } = startupRuntime(async () => ({ async setWindowLayoutFullScreen() {} }));
+  ability.context = { getApplicationContext: () => ({ setColorMode() {} }) };
+  ability.onCreate({}, {});
+  ability.onForeground();
+  ability.onWindowStageCreate(stage);
+  await loaded;
+  ability.onBackground();
+  assert.deepEqual(calls, [['restoreForumDns'], ['refreshAutomaticDns'], ['getMainWindow'], ['loadContent', 'pages/Index'], ['cancelAutomaticDns']]);
+});
 
 test('startup waits for the main window and full-window layout to finish before loading production content', async () => {
   const getting = deferred();

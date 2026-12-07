@@ -21,6 +21,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { handednessState } from '../services/HandednessState';
 import { forumApi } from '../services/ForumApi';
 import { forumSession } from '../models/ForumSession';
+import { cancelAutomaticDns, refreshAutomaticDns, restoreForumDns } from '../services/DnsSettings';
 
 const DOMAIN = 0x0000;
 
@@ -28,6 +29,7 @@ export default class EntryAbility extends UIAbility {
   private foreground: boolean = false;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    restoreForumDns(this.context);
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch (err) {
@@ -37,6 +39,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    cancelAutomaticDns();
     this.foreground = false;
     forumSession.foreground = false;
     handednessState.stop();
@@ -81,12 +84,14 @@ export default class EntryAbility extends UIAbility {
     this.foreground = true;
     forumSession.foreground = true;
     forumApi.setForeground(true);
+    void refreshAutomaticDns(this.context);
     handednessState.start();
     // Ability has brought to foreground
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onForeground');
   }
 
   onBackground(): void {
+    cancelAutomaticDns();
     this.foreground = false;
     forumSession.foreground = false;
     forumApi.setForeground(false);

@@ -97,6 +97,7 @@ export interface PostStream { posts: Post[]; stream: number[]; }
 export interface TopicDetails { canCreatePost: boolean; notificationLevel?: number; }
 export interface TopicDetail {
   id: number;
+  topicBookmarkId?: number;
   title: string;
   categoryId: number;
   tags?: string[];

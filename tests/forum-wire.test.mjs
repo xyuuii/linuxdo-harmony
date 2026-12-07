@@ -17,7 +17,7 @@ assert.ok(sdkTypeScript, 'DevEco SDK TypeScript is required; set DEVECO_TYPESCRI
 const ts = require(sdkTypeScript);
 const sourceRoot = fileURLToPath(new URL('../app/entry/src/main/ets/', import.meta.url));
 
-function runtime(nativeResponse) {
+function runtime(nativeResponse, storedCookies = 'app_session=test_fixture') {
   const modules = new Map();
   const nativeCalls = [];
   let destroyCount = 0;
@@ -43,7 +43,7 @@ function runtime(nativeResponse) {
   };
   const webview = {
     WebCookieManager: {
-      async fetchCookie() { return 'app_session=test_fixture'; },
+      async fetchCookie() { return storedCookies; },
       async configCookie() {},
       configCookieSync() {},
       async clearAllCookies() {}
@@ -132,6 +132,31 @@ function browserApi(rt, respond) {
 function json(payload, status = 200, headers = {}) {
   return { status, body: JSON.stringify(payload), headers };
 }
+
+test('a fresh guest shown a verification page can act immediately, with one native feed request', async () => {
+  const rt = runtime({ responseCode: 403, header: { 'cf-mitigated': 'challenge' }, result: '<html></html>' }, '');
+  const api = new rt.api.ForumApi();
+  let recoveries = 0;
+  api.registerBrowserRecovery(async () => { recoveries++; return false; });
+  await assert.rejects(api.fetchLatest(), error => error.kind === rt.api.ForumErrorKind.VerificationRequired);
+  assert.equal(recoveries, 0);
+  assert.equal(rt.nativeCalls.length, 1);
+});
+
+test('custom DoH changes the resolver of native requests while retaining the forum destination', async () => {
+  const rt = runtime({ responseCode: 200, header: {}, result: '{"topic_list":{"topics":[]}}' });
+  const api = new rt.api.ForumApi();
+  api.waitForSlot = async () => {};
+  api.dnsEndpoint = 'https://resolver.test/query';
+  await api.fetchLatest();
+  api.dnsEndpoint = '';
+  await api.fetchLatest();
+  const [custom, system] = rt.nativeCalls;
+  assert.equal(custom.url, system.url);
+  assert.equal(new URL(custom.url).origin, 'https://linux.do');
+  assert.equal(custom.options.dnsOverHttps, 'https://resolver.test/query');
+  assert.equal(system.options.dnsOverHttps, undefined);
+});
 
 test('reaction toggles preserve official receipts, CSRF, undo state and exactly one PUT per action', async () => {
   const rt = runtime();
@@ -1289,7 +1314,7 @@ test('post bookmarks use the official bookmarkable payload, confirmed bookmark I
     if (request.method === 'GET') { return json({ csrf: 'fixture-only-csrf' }); }
     return request.method === 'POST' ? json({ success: 'OK', id: 81 }) : json({ success: 'OK' });
   });
-  assert.equal(await api.createPostBookmark(71), 81);
+  assert.equal(await api.createBookmark('Post', 71), 81);
   await api.deleteBookmark(81);
   const writes = requests.filter(request => request.method !== 'GET');
   assert.deepEqual(writes.map(request => [request.path, request.method]),
@@ -1315,7 +1340,7 @@ test('bookmark receipt errors cannot invent success or repeat a state-changing r
     const rt = runtime();
     const { api, requests } = browserApi(rt, async request => request.method === 'GET' ?
       json({ csrf: 'fixture-only-csrf' }) : response);
-    await assert.rejects(() => api.createPostBookmark(71), error => error.kind === expected);
+    await assert.rejects(() => api.createBookmark('Post', 71), error => error.kind === expected);
     assert.equal(requests.filter(request => request.method === 'POST').length, 1);
   }
   for (const response of [json({}), { status: 200, body: 'unknown', headers: {} }]) {
@@ -1331,18 +1356,33 @@ test('invalid bookmark IDs and account changes during CSRF fetch cannot issue a 
   const rt = runtime();
   const { api, requests } = browserApi(rt, async () => json({ csrf: 'fixture-only-csrf' }));
   for (const id of [0, -1, 1.2, NaN, Infinity]) {
-    await assert.rejects(() => api.createPostBookmark(id), error => error.kind === 'rejected');
+    await assert.rejects(() => api.createBookmark('Post', id), error => error.kind === 'rejected');
     await assert.rejects(() => api.deleteBookmark(id), error => error.kind === 'rejected');
   }
   assert.equal(requests.length, 0);
   let release;
   const pending = browserApi(rt, () => new Promise(resolve => { release = resolve; }));
-  const operation = pending.api.createPostBookmark(71).then(value => ({ value }), error => ({ error }));
+  const operation = pending.api.createBookmark('Post', 71).then(value => ({ value }), error => ({ error }));
   await Promise.resolve();
   pending.api.resetSessionContext();
   release(json({ csrf: 'old-account-fixture' }));
   assert.equal((await operation).error.kind, 'cancelled');
   assert.equal(pending.requests.filter(request => request.method === 'POST').length, 0);
+});
+
+test('topic details retain separate topic and post bookmark IDs from Discourse', () => {
+  const rt = runtime();
+  const detail = rt.wire.detailFromWire({ id: 42, title: 'Test topic',
+    post_stream: { posts: [{ id: 71, post_number: 1 }, { id: 72, post_number: 2, bookmarked: false }], stream: [71, 72] },
+    bookmarks: [{ id: 12, bookmarkable_type: 'Post', bookmarkable_id: 71 },
+      { id: 13, bookmarkable_type: 'Topic', bookmarkable_id: 43 },
+      { id: 14, bookmarkable_type: 'Topic', bookmarkable_id: 42 },
+      { id: 15, bookmarkable_type: 'Post', bookmarkable_id: 72 }] });
+  assert.equal(detail.topicBookmarkId, 14);
+  assert.equal(detail.postStream.posts[0].bookmarkId, 12);
+  assert.equal(detail.postStream.posts[0].bookmarked, true);
+  assert.equal(detail.postStream.posts[1].bookmarkId, undefined);
+  assert.equal(rt.wire.postFromWire({ id: 71, bookmark_id: 12 }).bookmarked, true);
 });
 
 test('post bookmark mapping keeps known state, rejects unsafe IDs and preserves unknown metadata for partial receipts', () => {

@@ -102,6 +102,7 @@ test('EntryAbility starts in foreground and stops on background, stage destructi
   const events = [];
   const session = { foreground: false };
   const exports = load(source('entryability/EntryAbility'), {
+    refreshAutomaticDns() {}, cancelAutomaticDns() {},
     UIAbility: class {}, handednessState: { start: () => events.push('start'), stop: () => events.push('stop') },
     hilog: { info() {} }, forumSession: session,
     forumApi: { setForeground: active => events.push(active ? 'network-foreground' : 'network-background') }

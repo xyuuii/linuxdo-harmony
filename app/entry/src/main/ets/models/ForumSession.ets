@@ -8,6 +8,7 @@ export class ForumSession {
   @Trace unread: number = 0;
   @Trace loading: boolean = false;
   @Trace revision: number = 0;
+  @Trace bookmarksRevision: number = 0;
   @Trace lastError: string = '';
   private pollingTimer: number = -1;
   private unreadBusy: boolean = false;

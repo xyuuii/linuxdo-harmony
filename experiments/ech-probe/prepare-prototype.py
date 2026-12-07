@@ -42,31 +42,19 @@ shutil.copy2(probe / 'NativeEchProbePage.ets', pages / 'NativeEchProbePage.ets')
 index_path = pages / 'Index.ets'
 index = index_path.read_text()
 index = index.replace("import { ConnectionProbePage } from './ConnectionProbePage';", "import { ConnectionProbePage } from './ConnectionProbePage';\nimport { NativeEchProbePage } from './NativeEchProbePage';")
-index = index.replace("} else if (name === 'connection-probe') {\n      ConnectionProbePage({ topInset: this.topInset, bottomInset: this.bottomInset })", "} else if (name === 'connection-probe') {\n      NativeEchProbePage({ topInset: this.topInset, bottomInset: this.bottomInset, onWebCheck: (): void => { this.pushRoute('web-ech-probe', new ForumRoute()); } })\n    } else if (name === 'web-ech-probe') {\n      ConnectionProbePage({ topInset: this.topInset, bottomInset: this.bottomInset })")
+index = index.replace("} else if (name === 'connection-probe') {\n      ConnectionProbePage(", "} else if (name === 'connection-probe') {\n      NativeEchProbePage({ topInset: this.topInset, bottomInset: this.bottomInset, onWebCheck: (): void => { this.pushRoute('web-ech-probe', new ForumRoute()); } })\n    } else if (name === 'web-ech-probe') {\n      ConnectionProbePage(")
 trial = '--browser-trial' in sys.argv
 trial_doh = 'https://edge.1molchuan.top/linuxdo' if '--edge-doh' in sys.argv else 'https://kudo.ddd.oaifree.com/query-dns'
 trial_doh_label = 'edge 社区 DNS' if '--edge-doh' in sys.argv else 'kudo 社区 DNS'
 if trial:
     index = index.replace("import { ConnectionProbePage } from './ConnectionProbePage';",
                           "import { ConnectionProbePage } from './ConnectionProbePage';\nimport { connectionTraceSummary } from '../services/ConnectionProbe';")
-    # Load the engine and configure DNS before the normal browser profile is created.
-    # API26 logs a null engine and silently ignores setHttpDns before initialization.
-    ability_path = entry / 'src/main/ets/entryability/EntryAbility.ets'
-    ability = ability_path.read_text()
-    ability = "import { webview } from '@kit.ArkWeb';\n" + ability
-    anchor = '  onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {'
-    assert ability.count(anchor) == 1
-    ability = ability.replace(anchor, anchor + '''
-    try {
-      webview.WebviewController.initializeWebEngine();
-      webview.WebviewController.setHttpDns(webview.SecureDnsMode.SECURE_ONLY, '__TRIAL_DOH__');
-      hilog.info(DOMAIN, 'LinuxDoWebTrial', 'DNS configured before Web creation');
-    } catch (error) {
-      const code: number = (error as BusinessError).code;
-      hilog.warn(DOMAIN, 'LinuxDoWebTrial', 'DNS configuration failed code=%{public}d', Number.isFinite(code) ? code : -1);
-    }
-'''.replace('__TRIAL_DOH__', trial_doh))
-    ability_path.write_text(ability)
+    # Keep the trial resolver as its first-run default, including after diagnostics.
+    dns_path = entry / 'src/main/ets/services/DnsSettings.ets'
+    dns = dns_path.read_text()
+    anchor = "const DEFAULT_DNS_CHOICE: string = AUTOMATIC;"
+    assert dns.count(anchor) == 1
+    dns_path.write_text(dns.replace(anchor, f"const DEFAULT_DNS_CHOICE: string = '{trial_doh}';"))
     anchor = '  private openBrowser(): void {'
     index = index.replace(anchor, '''  private async checkTrialBrowserTrace(): Promise<void> {
     try {
@@ -302,9 +290,6 @@ web_probe.write_text(web_probe.read_text().replace('https://dns.alidns.com/dns-q
                      .replace('document.body.innerText', 'document.body.textContent'))
 web_page = pages / 'ConnectionProbePage.ets'
 page = web_page.read_text().replace('阿里公共 DNS', trial_doh_label)
-if trial:
-    page = page.replace('setHttpDns(webview.SecureDnsMode.OFF, CONNECTION_PROBE_DOH)',
-                        'setHttpDns(webview.SecureDnsMode.SECURE_ONLY, CONNECTION_PROBE_DOH)')
 anchor = '.onPageEnd(() => { void this.pageFinished(); })'
 page = page.replace(anchor, anchor + '''
             .onErrorReceive((event: OnErrorReceiveEvent) => {

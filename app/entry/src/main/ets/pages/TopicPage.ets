@@ -531,6 +531,7 @@ export struct TopicPage {
   @Event onQuote: (topicId: number, postNumber: number, quoteText: string) => void =
     (_topicId: number, _postNumber: number, _quoteText: string): void => {};
   @Local topic: TopicDetail | undefined = undefined;
+  @Local topicBookmarkId: number = 0;
   @Local topicCategory: Category | undefined = undefined;
   @Local reactionEmojiUrls: Map<string, string> = new Map<string, string>();
   @Local posts: Post[] = [];
@@ -761,6 +762,7 @@ export struct TopicPage {
     this.pictureInitialIndex = 0;
     this.showJump = false;
     this.topicOwnerId = 0;
+    this.topicBookmarkId = 0;
     this.error = '';
     this.loading = false;
     this.refreshing = false;
@@ -909,11 +911,6 @@ export struct TopicPage {
     this.scrollPolicy.reset();
   }
 
-  private bookmarkPrimaryPost(): void {
-    const post: Post | undefined = this.readerPrimaryPost;
-    if (post !== undefined) { void this.bookmark(post); }
-  }
-
   private rebuild(): void {
     this.viewportAnchorNumber = 0;
     this.rows = topicTreeRows(this.posts, this.expanded, this.collapsed, this.treeView);
@@ -1005,6 +1002,7 @@ export struct TopicPage {
       const detail: TopicDetail = await forumApi.fetchTopic(this.topicId, number);
       if (request !== this.generation || this.hidden || (this.session.user?.id || 0) !== owner) { return; }
       this.topic = detail;
+      this.topicBookmarkId = detail.topicBookmarkId ?? 0;
       this.topicCategory = undefined;
       void this.loadTopicCategory(detail.categoryId, request, owner);
       void this.loadReactionEmojis(request, owner);
@@ -1200,24 +1198,39 @@ export struct TopicPage {
     }
   }
 
-  private async bookmark(post: Post): Promise<void> {
-    if (!this.signedIn() || this.writeBusy) { return; }
+  private async bookmark(post?: Post): Promise<void> {
+    if (!this.signedIn() || this.writeBusy || this.hidden || this.topic === undefined) { return; }
     this.writeBusy = true;
     this.error = '';
     const request: number = this.generation;
     const cancellation: RequestCancellation = this.startWrite();
     try {
       let bookmarkId: number = 0;
-      if (post.bookmarked) {
-        if (!Number.isSafeInteger(post.bookmarkId) || (post.bookmarkId ?? 0) <= 0) {
-          throw new Error('收藏信息不完整，请刷新帖子后再试。');
+      const removing: boolean = post === undefined ? this.topicBookmarkId > 0 : !!post.bookmarked;
+      if (removing) {
+        let savedId: number = post === undefined ? this.topicBookmarkId : post.bookmarkId ?? 0;
+        let alreadyRemoved: boolean = false;
+        if (post !== undefined && savedId === 0) {
+          const matches: Post[] = await forumApi.fetchPosts(this.topicId, [post.id], cancellation);
+          if (request !== this.generation || this.hidden || cancellation.isCancelled) { return; }
+          const current: Post | undefined = matches.find((item: Post): boolean =>
+            item.id === post.id && item.topicId === this.topicId);
+          alreadyRemoved = current?.bookmarked === false;
+          savedId = current?.bookmarkId ?? 0;
         }
-        await forumApi.deleteBookmark(post.bookmarkId ?? 0, cancellation);
+        if (!alreadyRemoved) {
+          if (!Number.isSafeInteger(savedId) || savedId <= 0) {
+            throw new Error('收藏信息不完整，请刷新帖子后再试。');
+          }
+          await forumApi.deleteBookmark(savedId, cancellation);
+        }
       } else {
-        bookmarkId = await forumApi.createPostBookmark(post.id, cancellation);
+        bookmarkId = await forumApi.createBookmark(post === undefined ? 'Topic' : 'Post', post?.id ?? this.topicId, cancellation);
       }
       if (request !== this.generation || this.hidden || cancellation.isCancelled) { return; }
-      this.mergePosts([postWithBookmark(post, bookmarkId)]);
+      if (post === undefined) { this.topicBookmarkId = bookmarkId; }
+      else { this.mergePosts([postWithBookmark(post, bookmarkId)]); }
+      this.session.bookmarksRevision++;
       this.getUIContext().getPromptAction().showToast({ message: bookmarkId > 0 ? '已收藏' : '已取消收藏' });
     } catch (error) {
       if (request === this.generation && !this.hidden && !cancellation.isCancelled &&
@@ -1388,11 +1401,11 @@ export struct TopicPage {
       if (uris.length === 0) { return; }
       if ((this.session.user?.id || 0) !== owner) { throw new Error('账号已变化，本次保存已停止。'); }
       request = http.createHttp();
-      const response: http.HttpResponse = await request.request(url, {
+      const response: http.HttpResponse = await request.request(url, forumApi.withDns({
         method: http.RequestMethod.GET, expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: 15000, readTimeout: 30000, maxLimit: 50 * 1024 * 1024,
         header: await this.mediaHeaders(url), maxRedirects: 0
-      });
+      }));
       if (response.responseCode >= 300 && response.responseCode < 400) {
         throw new Error('附件地址发生跳转，请在浏览器中打开后下载。');
       }
@@ -1426,11 +1439,11 @@ export struct TopicPage {
       const headers: Record<string, string> = await this.mediaHeaders(url);
       if ((this.session.user?.id || 0) !== owner || !this.showPicture) { throw new Error('本次保存已停止。'); }
       headers['Accept'] = 'image/*';
-      const response: http.HttpResponse = await request.request(url, {
+      const response: http.HttpResponse = await request.request(url, forumApi.withDns({
         method: http.RequestMethod.GET, expectDataType: http.HttpDataType.ARRAY_BUFFER,
         connectTimeout: 15000, readTimeout: 20000, maxLimit: 20 * 1024 * 1024,
         header: headers, maxRedirects: 0
-      });
+      }));
       if (response.responseCode !== 200 || !(response.result instanceof ArrayBuffer)) { throw new Error('图片下载失败。'); }
       if ((this.session.user?.id || 0) !== owner || !this.showPicture) { throw new Error('本次保存已停止。'); }
       const bytes: ArrayBuffer = response.result;
@@ -1509,10 +1522,10 @@ export struct TopicPage {
             if (this.topic !== undefined) { this.topic.details.notificationLevel = level; }
           } })
         Divider().color($r('app.color.divider'))
-        Button(this.readerPrimaryPost?.bookmarked ? '取消收藏话题首楼' : '收藏话题首楼',
+        Button(this.topicBookmarkId > 0 ? '取消收藏话题' : '收藏话题',
           { buttonStyle: ButtonStyleMode.TEXTUAL }).width('100%').height(48)
-          .enabled(!this.loading && !this.writeBusy && this.readerPrimaryPost !== undefined)
-          .onClick((): void => { this.bookmarkPrimaryPost(); })
+          .enabled(!this.loading && !this.writeBusy && this.topic !== undefined)
+          .onClick((): void => { void this.bookmark(); })
         Button('复制话题链接', { buttonStyle: ButtonStyleMode.TEXTUAL }).width('100%').height(48)
           .enabled(this.readerPrimaryPost !== undefined)
           .onClick((): void => { const post: Post | undefined = this.readerPrimaryPost; if (post !== undefined) { void this.copyLink(post); } })
@@ -1595,13 +1608,13 @@ export struct TopicPage {
           .enabled(this.replyEnabled).accessibilityText(this.replyLabel)
           .onClick((): void => { if (this.signedIn()) { this.onCompose(this.topicId, 0, 0); } })
         Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-          SymbolGlyph(this.readerPrimaryPost?.bookmarked ? $r('sys.symbol.bookmark_fill') : $r('sys.symbol.bookmark'))
-            .fontSize(21).fontColor([this.readerPrimaryPost?.bookmarked ? $r('app.color.accent') : $r('app.color.text_primary')])
+          SymbolGlyph(this.topicBookmarkId > 0 ? $r('sys.symbol.bookmark_fill') : $r('sys.symbol.bookmark'))
+            .fontSize(21).fontColor([this.topicBookmarkId > 0 ? $r('app.color.accent') : $r('app.color.text_primary')])
         }.width(48).height(52).id('topic_bookmark')
           .backgroundColor(Color.Transparent).stateEffect(false).systemMaterial(uiMaterial.Material.empty)
-          .enabled(!this.loading && !this.writeBusy && this.readerPrimaryPost !== undefined)
-          .accessibilityText(this.readerPrimaryPost?.bookmarked ? '取消收藏话题首楼' : '收藏话题首楼')
-          .onClick((): void => { this.bookmarkPrimaryPost(); })
+          .enabled(!this.loading && !this.writeBusy && this.topic !== undefined)
+          .accessibilityText(this.topicBookmarkId > 0 ? '取消收藏话题' : '收藏话题')
+          .onClick((): void => { void this.bookmark(); })
         Divider().vertical(true).height(22).color($r('app.color.divider')).margin({ left: 4, right: 4 })
         Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
           Row({ space: 7 }) {

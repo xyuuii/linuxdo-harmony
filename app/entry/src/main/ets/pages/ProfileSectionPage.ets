@@ -24,6 +24,7 @@ export struct ProfileSectionPage {
   private lastLoadReset: boolean = true;
   private visible: boolean = false;
   private reloadOnShow: boolean = true;
+  private displayedBookmarksRevision: number = -1;
 
   @Monitor('session.revision')
   accountChanged(): void {
@@ -31,6 +32,7 @@ export struct ProfileSectionPage {
     this.fields = []; this.entries = []; this.hasMore = false; this.cursor = 0; this.busy = false;
     this.error = ''; this.needsLogin = this.session.user === undefined;
     this.reloadOnShow = true;
+    this.lastLoadReset = true;
     if (this.visible) { void this.load(true); }
   }
 
@@ -71,6 +73,7 @@ export struct ProfileSectionPage {
     const ownerId: number = this.session.user?.id || 0;
     const revision: number = this.session.revision;
     const section: ProfileSection = this.section;
+    const bookmarksRevision: number = this.session.bookmarksRevision;
     const boostDirection: ProfileBoostDirection = this.boostDirection;
     if (!username) { this.needsLogin = true; this.error = '请先登录再查看个人内容。'; return; }
     if (this.busy && !reset) { return; }
@@ -91,6 +94,7 @@ export struct ProfileSectionPage {
       });
       this.cursor = result.nextCursor; this.hasMore = result.hasMore;
       this.reloadOnShow = false;
+      if (section === ProfileSection.Bookmarks) { this.displayedBookmarksRevision = bookmarksRevision; }
     } catch (error) {
       if (this.pageIsVisible() && this.request === request && !request.isCancelled && this.session.user?.id === ownerId && this.session.revision === revision) {
         this.error = error instanceof ForumApiError ? error.message : '个人内容暂时无法加载';
@@ -175,7 +179,12 @@ export struct ProfileSectionPage {
         .onReachEnd((): void => { if (this.hasMore && !this.error && !this.busy) { void this.load(false); } })
     }.title(this.title()).padding({ top: this.topInset, bottom: this.bottomInset })
       .backgroundColor($r('app.color.page_background'))
-      .onShown((): void => { this.visible = true; if (this.reloadOnShow) { void this.load(this.lastLoadReset); } })
+      .onShown((): void => {
+        this.visible = true;
+        if (this.section === ProfileSection.Bookmarks && this.displayedBookmarksRevision !== this.session.bookmarksRevision) {
+          void this.load(true);
+        } else if (this.reloadOnShow) { void this.load(this.lastLoadReset); }
+      })
       .onHidden((): void => {
         this.visible = false; this.reloadOnShow = this.reloadOnShow || this.busy;
         this.request?.cancel(); this.request = undefined; this.busy = false;

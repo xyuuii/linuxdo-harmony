@@ -40,7 +40,8 @@ export function connectionTraceScript(control: boolean = false): string {
 }
 
 /** Per-request DoH, no Cookie headers, no redirects and no changes to the normal forum client. */
-export async function probeNativeConnection(doh: boolean, cancellation: RequestCancellation, control: boolean = false): Promise<string> {
+export async function probeNativeConnection(doh: boolean, cancellation: RequestCancellation, control: boolean = false,
+  endpoint: string = CONNECTION_PROBE_DOH): Promise<string> {
   if (cancellation.isCancelled) { return '检测已取消'; }
   const request: http.HttpRequest = http.createHttp();
   let timer: number = 0;
@@ -68,7 +69,7 @@ export async function probeNativeConnection(doh: boolean, cancellation: RequestC
         header: { 'Accept': 'text/plain' }, usingCache: false, maxRedirects: 0,
         connectTimeout: 4000, readTimeout: 6000, maxLimit: 8192
       };
-      if (doh) { options.dnsOverHttps = CONNECTION_PROBE_DOH; }
+      if (doh) { options.dnsOverHttps = endpoint; }
       request.request(control ? CONNECTION_CONTROL_URL : CONNECTION_PROBE_URL, options).then((response: http.HttpResponse): void => {
         finish(response.responseCode === 200 && typeof response.result === 'string' ?
           connectionTraceSummary(response.result, control) : `HTTP ${response.responseCode} · 未取得有效握手回执`);
