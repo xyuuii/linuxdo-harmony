@@ -126,14 +126,29 @@ export struct ForumErrorView {
   @Param needsVerification: boolean = false;
   @Event onRetry: () => void = (): void => {};
   @Event onVerify: () => void = (): void => {};
+  @Param compact: boolean = false;
+
+  @LocalBuilder
+  actionButton() {
+    Button(this.needsVerification ? '打开网页登录或验证' : '重试', { type: ButtonType.Capsule })
+      .fontColor($r('app.color.on_accent')).backgroundColor($r('app.color.accent')).height(48)
+      .onClick(() => { if (this.needsVerification) { this.onVerify(); } else { this.onRetry(); } })
+  }
+
   build() {
-    Column({ space: 16 }) {
-      SymbolGlyph($r('sys.symbol.wifi')).fontSize(32).fontColor([$r('app.color.text_secondary')])
-      Text(this.message).fontSize(15).fontColor($r('app.color.text_secondary'))
-        .lineHeight(24).textAlign(TextAlign.Center)
-      Button(this.needsVerification ? '打开网页登录或验证' : '重试', { type: ButtonType.Capsule })
-        .fontColor($r('app.color.on_accent')).backgroundColor($r('app.color.accent')).height(48)
-        .onClick(() => { if (this.needsVerification) { this.onVerify(); } else { this.onRetry(); } })
-    }.width('100%').padding(28).constraintSize({ minHeight: 220 })
+    if (this.compact) {
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center, alignItems: ItemAlign.Center }) {
+        Text(this.message).fontSize(15).fontColor($r('app.color.text_secondary')).lineHeight(24)
+          .textAlign(TextAlign.Center).padding({ top: 8, bottom: 8 }).margin({ right: 8 })
+        this.actionButton()
+      }.width('100%').padding({ top: 12, bottom: 12 })
+    } else {
+      Column({ space: 16 }) {
+        SymbolGlyph($r('sys.symbol.wifi')).fontSize(32).fontColor([$r('app.color.text_secondary')])
+        Text(this.message).fontSize(15).fontColor($r('app.color.text_secondary'))
+          .lineHeight(24).textAlign(TextAlign.Center)
+        this.actionButton()
+      }.width('100%').padding(28).constraintSize({ minHeight: 220 })
+    }
   }
 }

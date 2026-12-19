@@ -445,3 +445,122 @@ test('a queued neighbor loses its speculative status on selection, while a pull 
   await finish(requests[1], [item(12)]);
   assert.equal(page.queuedRead, undefined);
 });
+
+const retryButton = page => page.retryAction();
+
+async function failedHome(kind = 'network') {
+  const state = runtime();
+  const { feed, requests, ForumApiError } = state;
+  feed.immersiveTop = true;
+  feed.appearance.autoRefresh = true;
+  feed.appear();
+  requests[0].reject(Object.assign(new ForumApiError('fixture failure'), { kind }));
+  await flush();
+  return state;
+}
+
+test('reconnect: duplicate taps, native pull and refresh signal share one explicit retry', async () => {
+  const { feed, requests } = await failedHome();
+  const retry = retryButton(feed);
+  retry(); retry();
+  feed.refreshFromPull();
+  feed.refreshTopSignal++; feed.refreshLatestFromTop();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].token.cancelled, false);
+  assert.equal(feed.retrying, true);
+  assert.equal(feed.queuedRead.interactive, true);
+  await finish(requests[1], [item(7)]);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(ids(feed), [7]);
+  assert.equal(feed.error, '');
+  assert.equal(feed.retrying, false);
+  retry();
+  assert.equal(requests.length, 2);
+});
+
+test('reconnect: stale error actions cannot run on another account, page or superseding failure', async () => {
+  const { feed, requests, ForumApiError } = await failedHome();
+  const old = retryButton(feed);
+  feed.ownerId = 18;
+  feed.onReload();
+  requests[1].reject(new ForumApiError('new owner'));
+  await flush();
+  old();
+  assert.equal(requests.length, 2);
+  const retry = retryButton(feed);
+  policy(feed, false, true);
+  retry();
+  assert.equal(requests.length, 2);
+  policy(feed, true, true);
+  retryButton(feed)();
+  assert.equal(requests.length, 3);
+  requests[2].reject(new ForumApiError('third failure'));
+  await flush();
+  retry();
+  assert.equal(requests.length, 3);
+});
+
+test('reconnect: returning to foreground alone never retries network, authentication or server failures', async () => {
+  for (const kind of ['network','timeout','authentication','verification','forbidden','rate_limited','rejected','cancelled']) {
+    const { feed, requests, timers } = await failedHome(kind);
+    const tick = [...timers.values()][0];
+    feed.foreground = false; feed.foregroundChanged();
+    tick(); retryButton(feed)(); feed.refreshFromPull();
+    feed.refreshTopSignal++; feed.refreshLatestFromTop();
+    feed.foreground = true; feed.foregroundChanged();
+    for (const callback of [...timers.values()]) callback();
+    assert.equal(requests.length, 1, kind);
+    assert.equal(feed.error, 'fixture failure');
+    if (['authentication', 'verification'].includes(kind)) {
+      retryButton(feed)();
+      assert.equal(requests.length, 1);
+      assert.equal(feed.needsVerification, true);
+    }
+  }
+});
+
+test('reconnect: leaving the foreground or active list cancels the retry, with no silent restart', async () => {
+  for (const reason of ['background', 'neighbor', 'detach']) {
+    const { feed, requests } = await failedHome();
+    retryButton(feed)();
+    if (reason === 'background') { feed.foreground = false; feed.foregroundChanged(); }
+    if (reason === 'neighbor') policy(feed, false, true);
+    if (reason === 'detach') feed.disappear();
+    assert.equal(requests[1].token.cancelled, true, reason);
+    await finish(requests[1], [item(91)]);
+    if (reason === 'background') { feed.foreground = true; feed.foregroundChanged(); }
+    if (reason === 'neighbor') policy(feed, true, true);
+    if (reason === 'detach') feed.appear();
+    assert.deepEqual(ids(feed), []);
+    assert.equal(requests.length, 2, reason);
+    assert.equal(feed.error, 'fixture failure');
+    retryButton(feed)();
+    await finish(requests[2], [item(8)]);
+    assert.deepEqual(ids(feed), [8]);
+  }
+});
+
+test('reconnect: retry preserves refresh versus pagination even with old rows on screen', async () => {
+  for (const reset of [true,false]) {
+    const { feed, requests, ForumApiError } = runtime();
+    feed.appear(); await finish(requests[0], [item(1)]);
+    if (reset) feed.refreshFromPull(); else feed.loadNextPage();
+    requests[1].reject(new ForumApiError('offline')); await flush();
+    retryButton(feed)();
+    assert.equal(requests[2].page, reset ? 0 : 1);
+    assert.deepEqual(ids(feed), [1]);
+    await finish(requests[2], [item(2)]);
+    assert.deepEqual(ids(feed), reset ? [2] : [1,2]);
+  }
+});
+
+test('reconnect: a queued refresh never replays a failed request automatically', async () => {
+  const { feed, requests, ForumApiError } = runtime();
+  feed.appear();
+  feed.refreshTopSignal++; feed.refreshLatestFromTop();
+  requests[0].reject(Object.assign(new ForumApiError('verify'), { kind:'verification' }));
+  await flush();
+  assert.equal(requests.length, 1);
+  assert.equal(feed.needsVerification, true);
+  assert.equal(feed.pendingTopRefresh, false);
+});

@@ -18,6 +18,7 @@ export struct TopicFeed {
   @Param ownerId: number = 0;
   @Param refreshTopSignal: number = 0;
   @Param active: boolean = true;
+  @Param foreground: boolean = true;
   @Param prefetch: boolean = false;
   @Param filterIndex: number = 0;
   @Param appearance: AppearanceSettings = new AppearanceSettings();
@@ -38,7 +39,9 @@ export struct TopicFeed {
   @Local loaded: boolean = false;
   @Local error: string = '';
   @Local needsVerification: boolean = false;
-  private generation: number = 0;
+  @Local retrying: boolean = false;
+  @Local generation: number = 0;
+  private failedReset: boolean = true;
   private request: RequestCancellation | undefined = undefined;
   private autoTimer: number = -1;
   private visible: boolean = false;
@@ -68,7 +71,7 @@ export struct TopicFeed {
 
   @Monitor('refreshTopSignal', 'active')
   refreshLatestFromTop(): void {
-    if (!this.visible || !this.active || this.categoryId > 0) {
+    if (!this.visible || !this.active || !this.foreground || this.categoryId > 0 || this.retrying) {
       // A home refresh belongs only to the page selected when it was requested.
       this.consumedRefreshTopSignal = this.refreshTopSignal;
       this.pendingTopRefresh = false;
@@ -83,14 +86,36 @@ export struct TopicFeed {
     if (!this.pendingTopRefresh || this.busy) { return; }
     this.pendingTopRefresh = false;
     this.refreshing = true;
-    void this.load(true);
+    void this.load(true, !!this.error);
   }
 
   private refreshFromPull(): void {
     // Setting refreshing from the tab signal may also emit native onRefreshing.
-    if (!this.visible || !this.active || this.busy) { return; }
+    if (!this.visible || !this.active || !this.foreground || this.busy) { return; }
     this.refreshing = true;
-    void this.load(true);
+    void this.load(true, !!this.error);
+  }
+
+  // Bind the action to the failed request, including the original page direction.
+  private retryAction(): () => void {
+    const generation: number = this.generation;
+    const owner: number = this.ownerId;
+    return (): void => {
+      if (!this.visible || !this.active || !this.foreground || this.busy || !this.error ||
+        this.needsVerification || generation !== this.generation || owner !== this.ownerId) { return; }
+      this.pendingTopRefresh = false;
+      void this.load(this.failedReset, true);
+    };
+  }
+
+  @Monitor('foreground')
+  foregroundChanged(): void {
+    if (!this.foreground) {
+      this.pendingTopRefresh = false;
+      this.consumedRefreshTopSignal = this.refreshTopSignal;
+      if (this.retrying) { this.cancelRequest(); }
+    }
+    this.configureTimer();
   }
 
   private ensureInitialContent(): void {
@@ -112,6 +137,7 @@ export struct TopicFeed {
     this.request?.cancel();
     this.request = undefined;
     this.queuedRead = undefined;
+    this.retrying = false;
     this.generation++;
     this.busy = false;
     this.refreshing = false;
@@ -148,7 +174,7 @@ export struct TopicFeed {
       this.consumedRefreshTopSignal = this.refreshTopSignal;
       // A neighboring page may finish its first prefetch. Background refreshes
       // and pagination never compete with the page the reader is using.
-      if (!this.prefetch || !this.requestIsInitial) { this.cancelRequest(); }
+      if (this.retrying || !this.prefetch || !this.requestIsInitial) { this.cancelRequest(); }
     }
     this.refreshLatestFromTop();
     this.ensureInitialContent();
@@ -157,9 +183,9 @@ export struct TopicFeed {
 
   private configureTimer(): void {
     if (this.autoTimer >= 0) { clearInterval(this.autoTimer); this.autoTimer = -1; }
-    if (this.visible && this.active && this.appearance.autoRefresh) {
+    if (this.visible && this.active && this.foreground && this.appearance.autoRefresh) {
       this.autoTimer = setInterval(() => {
-        if (this.visible && this.active && !this.busy) { void this.load(true); }
+        if (this.visible && this.active && this.foreground && !this.busy && !this.error) { void this.load(true); }
       }, 600000);
     }
   }
@@ -188,7 +214,7 @@ export struct TopicFeed {
     } catch (_) {}
   }
 
-  private async load(reset: boolean): Promise<void> {
+  private async load(reset: boolean, retry: boolean = false): Promise<void> {
     if (!this.visible || (!this.active && (!this.prefetch || this.loaded || !reset))) { return; }
     if (this.busy && !reset) { return; }
     this.request?.cancel();
@@ -197,10 +223,11 @@ export struct TopicFeed {
     const generation: number = ++this.generation;
     this.busy = true;
     this.requestIsInitial = reset && !this.loaded;
+    this.retrying = retry;
     this.queuedRead = { prefetch: this.requestIsInitial && this.prefetch && !this.active,
-      interactive: this.active && reset && this.refreshing };
-    this.error = '';
-    this.needsVerification = false;
+      interactive: this.active && (retry || (reset && this.refreshing)) };
+    // Preserve the last failure until a retry succeeds, including when a page is hidden.
+    if (!retry) { this.error = ''; this.needsVerification = false; }
     const page: number = reset ? 0 : this.page + 1;
     const filter: TopicFeedFilter = topicFeedFilters[this.filterIndex].value;
     try {
@@ -209,6 +236,7 @@ export struct TopicFeed {
         await forumApi.fetchTopicFeed(filter, page, token, { categoryId: this.browseCategoryId,
           tagName: this.tagName, sortOrder: this.sortOrder, topPeriod: this.topPeriod }, this.queuedRead);
       if (this.generation !== generation) { return; }
+      this.error = ''; this.needsVerification = false;
       const combined: TopicListItem[] = reset ? result.items : this.items.concat(result.items);
       const seen: Set<number> = new Set<number>();
       this.items = combined.filter((item: TopicListItem): boolean => {
@@ -224,12 +252,14 @@ export struct TopicFeed {
       }
     } catch (error) {
       if (this.generation !== generation) { return; }
+      this.pendingTopRefresh = false;
+      this.failedReset = reset;
       this.error = error instanceof ForumApiError ? error.message : '话题暂时无法加载，请检查网络后重试。';
       this.needsVerification = error instanceof ForumApiError &&
         (error.kind === ForumErrorKind.VerificationRequired || error.kind === ForumErrorKind.AuthenticationRequired);
     } finally {
       if (this.generation === generation) {
-        this.busy = false; this.refreshing = false; this.requestIsInitial = false;
+        this.busy = false; this.refreshing = false; this.requestIsInitial = false; this.retrying = false;
         this.request = undefined;
         this.queuedRead = undefined;
         this.refreshLatestFromTop();
@@ -289,9 +319,14 @@ export struct TopicFeed {
               .width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH - 2 * FEED_SIDE_PADDING })
           }, (item: TopicListItem): string => JSON.stringify(item))
           ListItem() {
-            if (this.error.length > 0) {
-              ForumErrorView({ message: this.error, needsVerification: this.needsVerification,
-                onRetry: (): void => { void this.load(this.items.length === 0); }, onVerify: this.onVerify })
+            if (this.retrying) {
+              Row({ space: 10 }) {
+                LoadingProgress().width(24).height(24)
+                Text('正在重试…').fontSize(14).fontColor($r('app.color.text_secondary'))
+              }.width('100%').justifyContent(FlexAlign.Center).padding(18).id('topic_retry_progress')
+            } else if (this.error.length > 0) {
+              ForumErrorView({ message: this.error, needsVerification: this.needsVerification, compact: this.immersiveTop,
+                onRetry: this.retryAction(), onVerify: this.onVerify })
             } else if (this.busy && this.items.length > 0) {
               Row({ space: 12 }) {
                 LoadingProgress().width(24).height(24)

@@ -1,3 +1,4 @@
+import { forumSession } from '../models/ForumSession';
 import { TopicPin, TopicPins } from '../services/TopicPins';
 import { uiMaterial } from '@kit.ArkUI';
 import { Category, TopicFeedFilterOption, topicFeedFilters } from '../models/ForumModels';
@@ -302,7 +303,7 @@ export struct HomeTopicFeed {
       Swiper(this.swiperController) {
         ForEach(this.pages, (page: HomeFeedPage) => {
           TopicFeed({ filterIndex: page.index, active: this.mounted && this.active && this.filterIndex === page.index,
-            prefetch: this.shouldPrefetch(page.index), appearance: this.appearance,
+            prefetch: this.shouldPrefetch(page.index), foreground: forumSession.foreground, appearance: this.appearance,
             browseCategoryId: this.selectedCategoryId, tagName: this.selectedTag,
             sortOrder: this.sortValues[this.sortIndex], topPeriod: this.periodValues[this.periodIndex],
             reloadSignal: this.reloadSignal, ownerId: this.ownerId, refreshTopSignal: page.refreshSignal,
