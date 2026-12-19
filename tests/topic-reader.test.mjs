@@ -90,7 +90,8 @@ function readerRuntime() {
     ScrollSource,
     ScrollState,
     curves: { springMotion: (...args) => ({ spring: args }) },
-    forumApi: api, ForumApiError, ForumErrorKind: { Cancelled: 'cancelled' },
+    forumApi: api, ForumApiError, ForumErrorKind: { Cancelled: 'cancelled', Forbidden: 'forbidden',
+      AuthenticationRequired: 'authentication_required', NotFound: 'not_found' },
     RequestCancellation: class { isCancelled = false; cancel() { this.isCancelled = true; } },
     http: { createHttp: prohibited }, fileIo: { open: prohibited },
     picker: { DocumentViewPicker: prohibited },
@@ -131,12 +132,43 @@ function readerRuntime() {
   const productionReload = page.reload.bind(page);
   page.reload = number => { reads.push(number); };
   const layout = () => { while (timers.length > 0) { timers.shift().callback(); } };
-  return { page, session, timers, cancelledTimers, reads, bars, animations, layout, api, productionReload, messages };
+  return { ForumApiError, page, session, timers, cancelledTimers, reads, bars, animations, layout, api, productionReload, messages };
 }
 
 function imagePost(id, cooked) {
   return { id, postNumber: id, topicId: 100, cooked, replyToPostNumber: 0, replyCount: 0 };
 }
+
+test('authoritative topic access loss clears retained content, while a transient failure or missing floor does not', async () => {
+  for (const [kind, floor, denied] of [['authentication_required', 1, true], ['forbidden', 3, true],
+    ['not_found', 1, true], ['not_found', 3, false], ['verification_required', 1, false], ['network', 1, false]]) {
+    const { page, api, productionReload, ForumApiError } = readerRuntime();
+    const posts = [imagePost(1, 'cached body'), imagePost(3, 'cached reply')];
+    Object.assign(page, { topicId: 100, topicOwnerId: 7, entered: true, posts, showTopicOptions: true,
+      topic: { id: 100, title: 'cached title', postStream: { posts, stream: [1, 3] } } });
+    page.rebuild();
+    api.fetchTopic = async () => { throw new ForumApiError(kind, kind); };
+    await productionReload(floor);
+    assert.equal(page.error, kind);
+    assert.equal(page.loading, false);
+    assert.equal(page.rows.length, denied ? 0 : 2);
+    assert.equal(page.topic?.title, denied ? undefined : 'cached title');
+    assert.equal(page.readerPrimaryPost?.id, denied ? undefined : 1);
+    assert.equal(page.currentPin()?.floor, denied ? undefined : 1);
+    assert.equal(page.showTopicOptions, !denied);
+  }
+});
+
+test('missing supplemental root data cannot clear a successfully loaded detail', async () => {
+  const { page, api, productionReload, ForumApiError } = readerRuntime();
+  Object.assign(page, { topicId: 100, topicOwnerId: 7, entered: true });
+  api.fetchTopic = async () => ({ id: 100, title: 'fresh', postStream: { posts: [imagePost(3, 'reply')], stream: [1, 3] } });
+  api.fetchPosts = async () => { throw new ForumApiError('forbidden', 'root unavailable'); };
+  await productionReload(3);
+  assert.equal(page.topic.title, 'fresh');
+  assert.equal(page.rows[0].post.postNumber, 3);
+  assert.equal(page.error, 'root unavailable');
+});
 
 test('reader floor progress uses the full highest floor and stays bounded across empty or stale state', () => {
   const { page } = readerRuntime();
@@ -752,6 +784,57 @@ test('pin from the actual reader, scroll in threaded order, hide, reopen from di
   assert.equal(values.get('pins_7'), '[]');
 });
 
+test('leaving while owner pins are still loading retains the final visible floor without creating another pin', async () => {
+  for (const existing of [true, false]) {
+    const { page } = readerRuntime();
+    const { values, storage } = localPins();
+    const gate = Promise.withResolvers();
+    const pins = new TopicPins(() => gate.promise);
+    const saved = [{ id: existing ? 100 : 200, title: '旧标题', floor: 3 }];
+    values.set('pins_7', JSON.stringify(saved));
+    const loading = pins.load(7);
+    Object.assign(page, { pins, topicId: 100, topicOwnerId: 7, entered: true, currentNumber: 23,
+      topic: { id: 100, title: '当前标题' }, rows: [23, 24].map(id => ({ post: imagePost(id, 'mock') })) });
+    page.settleReaderScroll();
+    page.currentNumber = 24;
+    page.hideFromNavigation();
+    gate.resolve(storage);
+    await loading;
+    await pins.load(7);
+    assert.deepEqual(JSON.parse(values.get('pins_7')), existing ? [{ id: 100, title: '当前标题', floor: 24 }] : saved);
+  }
+});
+
+test('a late initial pin read must not apply the former reader offset or title to a different owner', async () => {
+  const { page, session } = readerRuntime();
+  const { values, storage } = localPins();
+  const gate = Promise.withResolvers();
+  const pins = new TopicPins(() => gate.promise);
+  const old = [{ id: 100, title: 'A', floor: 2 }];
+  const other = [{ id: 100, title: 'B', floor: 8 }];
+  values.set('pins_7', JSON.stringify(old));
+  values.set('pins_9', JSON.stringify(other));
+  void pins.load(7);
+  Object.assign(page, { pins, topicId: 100, topicOwnerId: 7, entered: true, currentNumber: 23,
+    topic: { id: 100, title: '旧账号' }, rows: [{ post: imagePost(23, 'mock') }] });
+  page.hideFromNavigation();
+  session.user = { id: 9 };
+  page.accountChanged();
+  gate.resolve(storage);
+  await pins.load(9);
+  assert.deepEqual(pins.entries, other);
+  assert.deepEqual(JSON.parse(values.get('pins_9')), other);
+  assert.deepEqual(JSON.parse(values.get('pins_7')), old);
+});
+
+test('switching account closes the old reader sharing state even if its dismiss callback is delayed', () => {
+  const { page, session } = readerRuntime();
+  Object.assign(page, { topicOwnerId: 7, topicId: 100, topic: { id: 100 }, sharingPanelOpen: true });
+  session.user = { id: 9 };
+  page.accountChanged();
+  assert.equal(page.sharingPanelOpen, false);
+});
+
 test('missing targets, pending jumps and unconfirmed sessions do not overwrite a saved floor', async () => {
   const { pins } = localPins();
   const { page, session } = readerRuntime();
@@ -996,4 +1079,138 @@ test('leaving a deleted target by scrolling unlocks pagination and end detection
   page.nativeIndexChanged(0, 4, 3);
   page.readScroll(12, ScrollState.Scroll, ScrollSource.DRAG);
   assert.equal(page.error, 'unrelated error');
+});
+
+function jumpToFourthChild({ y = 12, inset = 0, height = 227 } = {}) {
+  const { page, layout, reads, session } = readerRuntime();
+  const posts = [imagePost(1, 'main'), imagePost(2, 'parent'),
+    ...[3, 4, 5, 7].map(n => ({ ...imagePost(n, 'reply'), replyToPostNumber: 2 }))];
+  for (const p of posts) p.username = [1, 7].includes(p.id) ? 'owner' : 'reader';
+  Object.assign(page, { topicOwnerId: 7, topicId: 100, entered: true, posts, topInset: inset,
+    topic: { id: 100, postStream: { stream: posts.map(p => p.id) } } });
+  const measured = [], moves = [];
+  page.scroller.getItemRect = index => { measured.push(index); return { x: 0, y, width: 320, height }; };
+  page.scroller.scrollBy = (x, dy) => moves.push([x, dy]);
+  page.rebuild();
+  assert.ok(!page.rows.some(row => row.post.id === 7));
+  page.openFloorNavigation();
+  page.locateAuthorReply(7);
+  layout();
+  assert.deepEqual(page.scroller.indexCalls, [[7, false, 'start']]);
+  assert.equal(page.currentNumber, 7);
+  assert.equal(page.highlightedId, 7);
+  assert.deepEqual(reads, []);
+  return { page, measured, moves, session };
+}
+
+test('an expanded author reply clears the header once using the actual list rectangle', () => {
+  for (const [y, inset, dy] of [[12, 0, -44], [-12, 0, -68], [31, 24, -49]]) {
+    const { page, measured, moves } = jumpToFourthChild({ y, inset });
+    page.postVisibilityChanged(5, true);
+    page.postVisibilityChanged(7, false);
+    assert.deepEqual(measured, []);
+    page.postVisibilityChanged(7, true);
+    page.postVisibilityChanged(7, true);
+    assert.deepEqual(measured, [7]);
+    assert.deepEqual(moves, [[0, dy]]);
+    assert.equal(page.currentNumber, 7);
+    assert.equal(page.highlightedId, 7);
+  }
+});
+
+test('visible, end-clamped and invalid reply rectangles do not move the reader', () => {
+  for (const rect of [{ y: 56 }, { y: 112 }, { y: 55.8 }, { y: NaN }, { height: 0 }]) {
+    const { page, moves } = jumpToFourthChild(rect);
+    page.postVisibilityChanged(7, true);
+    assert.deepEqual(moves, []);
+  }
+  const { page, moves } = jumpToFourthChild();
+  page.scroller.getItemRect = () => { throw new Error('detached'); };
+  assert.doesNotThrow(() => page.postVisibilityChanged(7, true));
+  assert.deepEqual(moves, []);
+});
+
+test('manual scrolling, navigation, rebuild or identity change cancels pending reply alignment', () => {
+  for (const interrupt of [
+    page => page.readScroll(12, ScrollState.Scroll, ScrollSource.DRAG),
+    page => page.hideFromNavigation(),
+    page => page.rebuild(),
+    page => { page.foreground = false; },
+    page => { page.readerCovered = true; },
+    page => { page.highlightedId = 99; },
+    (_page, session) => { session.user = { id: 9 }; }
+  ]) {
+    const { page, moves, session } = jumpToFourthChild();
+    interrupt(page, session);
+    page.postVisibilityChanged(7, true);
+    assert.deepEqual(moves, []);
+  }
+});
+
+test('a later top-level jump cannot be moved by the previous nested reply', () => {
+  const { page, measured, moves } = jumpToFourthChild();
+  page.pendingNumber = 2;
+  page.locatePending();
+  page.postVisibilityChanged(7, true);
+  page.postVisibilityChanged(2, true);
+  assert.deepEqual(measured, []);
+  assert.deepEqual(moves, []);
+  assert.equal(page.currentNumber, 2);
+});
+
+function queuedAuthorJumps() {
+  const rt = readerRuntime();
+  const posts = [1, 2, 3, 4, 5, 7, 12].map(n => ({
+    ...imagePost(n, 'reply'), username: [1, 7, 12].includes(n) ? 'owner' : 'reader',
+    replyToPostNumber: n > 2 && n <= 7 ? 2 : 0
+  }));
+  const { page } = rt;
+  Object.assign(page, { topicOwnerId: 7, topicId: 100, entered: true, posts,
+    topic: { id: 100, postStream: { stream: posts.map(p => p.id) } } });
+  page.rebuild();
+  const go = n => { page.openFloorNavigation(); page.locateAuthorReply(n); };
+  return { ...rt, go };
+}
+
+test('dragging before the layout callback cancels the queued jump and its correction', () => {
+  const { page, go, layout } = queuedAuthorJumps();
+  const moves = [];
+  page.scroller.getItemRect = () => ({ y: 12, height: 227 });
+  page.scroller.scrollBy = (x, y) => moves.push([x, y]);
+  go(7);
+  page.nativeIndexChanged(2, 5, 3);
+  page.readScroll(12, ScrollState.Scroll, ScrollSource.DRAG);
+  layout();
+  page.postVisibilityChanged(7, true);
+  assert.equal(page.currentNumber, 2);
+  assert.equal(page.pendingNumber, 0);
+  assert.deepEqual(page.scroller.indexCalls, []);
+  assert.deepEqual(moves, []);
+});
+
+test('each layout callback owns its jump, including consecutive requests for the same floor', () => {
+  for (const target of [12, 7]) {
+    const { page, go, timers } = queuedAuthorJumps();
+    go(7);
+    const old = timers.shift();
+    go(target);
+    const fresh = timers.shift();
+    old.callback();
+    assert.deepEqual(page.scroller.indexCalls, []);
+    assert.equal(page.pendingNumber, target);
+    fresh.callback();
+    assert.equal(page.currentNumber, target);
+    assert.deepEqual(page.scroller.indexCalls, [[target === 7 ? 7 : 8, false, 'start']]);
+  }
+});
+
+test('zero movement and programmatic scrolling preserve the queued jump', () => {
+  const { page, go, layout } = queuedAuthorJumps();
+  go(7);
+  page.nativeIndexChanged(2, 5, 3);
+  page.readScroll(0, ScrollState.Scroll, ScrollSource.DRAG);
+  page.readScroll(12, ScrollState.Scroll, ScrollSource.SCROLLER);
+  layout();
+  assert.equal(page.currentNumber, 7);
+  assert.deepEqual(page.scroller.indexCalls, [[7, false, 'start']]);
 });

@@ -84,13 +84,16 @@ export class TopicPins {
 
   private update(owner: number, input: TopicPin, action: string): Promise<void> {
     const pin: TopicPin | undefined = cleanPin(input);
-    if (owner !== this.ownerId || !this.ready || pin === undefined || (action !== 'move' && this.busy)) {
+    const awaitingLoad: boolean = action === 'move' && !this.ready && !this.error;
+    if (owner !== this.ownerId || (!this.ready && !awaitingLoad) || pin === undefined || (action !== 'move' && this.busy)) {
       return this.tail;
     }
     const revision: number = this.revision;
     const manual: boolean = action !== 'move';
     if (manual) { this.busy = true; this.error = ''; }
     this.tail = this.tail.then(async (): Promise<void> => {
+      // A quick exit can precede the initial read. Only update a pin that the same load actually found.
+      if (awaitingLoad && (revision !== this.revision || this.find(owner, pin.id) === undefined)) { return; }
       try {
         const store: preferences.Preferences = await this.open();
         const key: string = `pins_${owner}`;

@@ -577,6 +577,8 @@ export struct TopicPage {
   private readonly scrollPolicy: TopicScrollPolicy = new TopicScrollPolicy();
   private pictureScrollOffset: number = 0;
   private pendingNumber: number = 0;
+  private floorLayoutRevision: number = 0;
+  private replyAlignmentIndex: number = -1;
   private restoreOwnerPin: boolean = false;
   private preserveRequestedFloor: boolean = false;
   private viewportAnchorNumber: number = 0;
@@ -596,6 +598,7 @@ export struct TopicPage {
   private readTimer: number = 0;
   private readRequest: RequestCancellation | undefined = undefined;
   private quoteRequest: RequestCancellation | undefined = undefined;
+  private activeShareDismiss: (() => void) | undefined = undefined;
   private readFinalizing: boolean = false;
   private readOwnerId: number = 0;
   private readSessionGeneration: number = -1;
@@ -630,9 +633,10 @@ export struct TopicPage {
   }
 
   private savePinnedFloor(): void {
-    if (!this.pinned) { return; }
+    const pins: TopicPins | undefined = this.pins;
+    if (pins === undefined || pins.ownerId !== this.topicOwnerId || (pins.ready && !this.pinned)) { return; }
     const pin: TopicPin | undefined = this.currentPin();
-    if (pin !== undefined) { void this.pins?.rememberFloor(this.topicOwnerId, pin); }
+    if (pin !== undefined) { void pins.rememberFloor(this.topicOwnerId, pin); }
   }
 
   private async togglePin(): Promise<void> {
@@ -704,6 +708,7 @@ export struct TopicPage {
   }
 
   private postVisibilityChanged(postNumber: number, visible: boolean): void {
+    if (visible && postNumber === this.currentNumber) { this.alignRevealedReply(); }
     this.syncReadingContext();
     if (visible) { this.visibleReadPosts.add(postNumber); } else { this.visibleReadPosts.delete(postNumber); }
     this.readTracker?.setPostVisible(postNumber, visible, Date.now());
@@ -798,6 +803,8 @@ export struct TopicPage {
 
   @Monitor('session.revision')
   accountChanged(): void {
+    this.activeShareDismiss = undefined;
+    this.sharingPanelOpen = false;
     this.showTopicOptions = false;
     const owner: number = this.session.user?.id ?? 0;
     void this.pins?.load(owner);
@@ -927,23 +934,28 @@ export struct TopicPage {
     this.pendingNumber = 0;
   }
 
+  @Computed
+  get readerHeaderHeight(): number { return this.topInset + 56; }
+
   private readScroll(offset: number, state: ScrollState, source: ScrollSource): void {
     const blocked: boolean = this.hidden || this.showPicture || this.showJump || this.readerCovered || this.showTopicOptions ||
       this.sharingPanelOpen || this.showFlag || this.showHistory || this.loading || this.refreshing;
     const userDriven: boolean = source === ScrollSource.DRAG || source === ScrollSource.FLING ||
       source === ScrollSource.OTHER_USER_INPUT;
     if (userDriven && Number.isFinite(offset) && offset !== 0 && !blocked) {
-      // A deleted target must not freeze progress after the reader deliberately scrolls away.
-      if (this.pendingNumber > 0 && this.viewportAnchorNumber > 0 &&
-        !this.posts.some((post: Post): boolean => post.postNumber === this.pendingNumber)) {
+      // A real drag supersedes a queued local jump. Keep an unresolved floor until
+      // the viewport supplies a replacement, so its pin cannot fall back to #1.
+      if (this.pendingNumber > 0 && (this.viewportAnchorNumber > 0 ||
+        this.posts.some((post: Post): boolean => post.postNumber === this.pendingNumber))) {
         this.releasePendingFloor();
       }
+      this.replyAlignmentIndex = -1;
       this.preserveRequestedFloor = false;
       this.applyViewportReadingAnchor();
     }
     if (userDriven) { this.readTracker?.recordInteraction(Date.now()); }
     // contentStartOffset makes the native list's origin negative, including the overlay title.
-    const readingOffset: number = this.scroller.currentOffset().yOffset + this.topInset + 56;
+    const readingOffset: number = this.scroller.currentOffset().yOffset + this.readerHeaderHeight;
     const expanded: boolean | undefined = this.scrollPolicy.update(offset, userDriven,
       readingOffset <= 1, blocked || this.appearance.reduceMotion || this.appearance.highContrast || this.appearance.immersiveTopics === false);
     if (expanded !== undefined) { this.toolbarExpanded = expanded; }
@@ -1000,6 +1012,8 @@ export struct TopicPage {
   }
 
   private rebuild(): void {
+    const revision: number = ++this.floorLayoutRevision;
+    this.replyAlignmentIndex = -1;
     this.viewportAnchorNumber = 0;
     this.rows = topicTreeRows(this.posts, this.expanded, this.collapsed, this.treeView);
     const present: Set<number> = new Set<number>(this.rows.map((row: TopicTreeRow): number => row.post.postNumber));
@@ -1010,7 +1024,13 @@ export struct TopicPage {
     });
     this.source.update(this.rows);
     if (this.pendingNumber > 0) {
-      setTimeout((): void => { this.locatePending(); }, 30);
+      const request: number = this.generation;
+      const target: number = this.pendingNumber;
+      setTimeout((): void => {
+        if (revision === this.floorLayoutRevision && request === this.generation && target === this.pendingNumber) {
+          this.locatePending();
+        }
+      }, 30);
     }
   }
 
@@ -1058,8 +1078,26 @@ export struct TopicPage {
       this.preserveRequestedFloor = true;
       this.highlightedId = this.rows[index].post.id;
       this.releasePendingFloor();
+      this.replyAlignmentIndex = this.rows[index].depth > 0 ? index + 2 : -1;
       this.scroller.scrollToIndex(firstPost ? 0 : index + 2, false, ScrollAlign.START);
     }
+  }
+
+  // Expanding a branch moves its controls off the preceding cached row. START can use
+  // its old height. Check the actual item once, after the list reports it in view.
+  private alignRevealedReply(): void {
+    const index: number = this.replyAlignmentIndex;
+    if (index < 2) { return; }
+    this.replyAlignmentIndex = -1;
+    if (!this.preserveRequestedFloor || !this.foreground || !this.readingViewportActive() ||
+      this.rows[index - 2]?.post.id !== this.highlightedId) { return; }
+    try {
+      const rect: RectResult = this.scroller.getItemRect(index);
+      const delta: number = rect.y - this.readerHeaderHeight;
+      if (rect.height > 0 && Number.isFinite(delta) && delta < -0.5) {
+        this.scroller.scrollBy(0, delta);
+      }
+    } catch { /* The list can detach between visibility and measurement. */ }
   }
 
   private viewportReadingAnchorChanged(centerIndex: number): void {
@@ -1087,6 +1125,7 @@ export struct TopicPage {
     const owner: number = this.session.user?.id || 0;
     this.loading = true;
     this.error = '';
+    let receivedDetail: boolean = false;
     try {
       if (this.restoreOwnerPin) {
         await this.pins?.load(owner);
@@ -1095,6 +1134,7 @@ export struct TopicPage {
       }
       const detail: TopicDetail = await forumApi.fetchTopic(this.topicId, number);
       if (request !== this.generation || this.hidden || (this.session.user?.id || 0) !== owner) { return; }
+      receivedDetail = true;
       this.restoreOwnerPin = false;
       this.topic = detail;
       this.topicBookmarkId = detail.topicBookmarkId ?? 0;
@@ -1122,7 +1162,22 @@ export struct TopicPage {
         this.error = this.missingFloorMessage(number);
       }
     } catch (error) {
-      if (request === this.generation && !this.hidden) { this.error = failureMessage(error); }
+      if (request === this.generation && !this.hidden && owner === (this.session.user?.id ?? 0)) {
+        // A missing numbered floor or a failed supplemental fetch does not revoke the whole topic.
+        if (!receivedDetail && error instanceof ForumApiError &&
+          (error.kind === ForumErrorKind.AuthenticationRequired || error.kind === ForumErrorKind.Forbidden ||
+            (error.kind === ForumErrorKind.NotFound && number === 1))) {
+          this.resetReadingIdentity();
+          this.quoteRequest?.cancel(); this.quoteRequest = undefined;
+          this.showFlag = false; this.flagTarget = undefined;
+          this.showHistory = false; this.historyTarget = undefined;
+          this.showPicture = false; this.pictureUrl = ''; this.pictureUrls = [];
+          this.showJump = false; this.showTopicOptions = false;
+          this.topic = undefined; this.topicCategory = undefined; this.topicBookmarkId = 0;
+          this.posts = [];
+        }
+        this.error = failureMessage(error);
+      }
     } finally {
       if (request === this.generation) { this.loading = false; this.refreshing = false; }
       this.rebuild();
@@ -1260,8 +1315,15 @@ export struct TopicPage {
     } finally { if (this.quoteRequest === cancellation) { this.quoteRequest = undefined; } }
   }
 
+  private canLinkPost(post: Post): boolean {
+    return !this.hidden && !this.session.loading && !this.session.lastError &&
+      this.topicOwnerId === (this.session.user?.id ?? 0) && this.topic?.id === this.topicId &&
+      (post.topicId === 0 || post.topicId === this.topicId) &&
+      this.posts.some((item: Post): boolean => item.id === post.id && item.postNumber === post.postNumber);
+  }
+
   private async copyLink(post: Post): Promise<void> {
-    if (this.hidden) { return; }
+    if (!this.canLinkPost(post)) { return; }
     const request: number = this.generation;
     try {
       await copyPostLink(this.topicId, post.postNumber);
@@ -1276,17 +1338,23 @@ export struct TopicPage {
   }
 
   private async sharePost(post: Post, anchorId: string = ''): Promise<void> {
-    if (this.hidden) { return; }
+    if (this.sharingPanelOpen || !this.canLinkPost(post)) { return; }
     const request: number = this.generation;
+    const dismiss: () => void = (): void => {
+      if (this.activeShareDismiss !== dismiss) { return; }
+      this.activeShareDismiss = undefined;
+      this.sharingPanelOpen = false;
+      this.syncReadingContext();
+    };
+    this.activeShareDismiss = dismiss;
     this.sharingPanelOpen = true; this.syncReadingContext();
     try {
       const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       await sharePostLink(context, this.topicId, post.postNumber, this.topic?.title || 'LINUX DO',
-        anchorId || `post_more_${post.id}`, (): void => {
-          if (request === this.generation) { this.sharingPanelOpen = false; this.syncReadingContext(); }
-        });
+        anchorId || `post_more_${post.id}`, dismiss);
     } catch {
-      this.sharingPanelOpen = false; this.syncReadingContext();
+      if (this.activeShareDismiss !== dismiss) { return; }
+      dismiss();
       if (request === this.generation && !this.hidden) {
         this.getUIContext().getPromptAction().showToast({ message: '暂时无法打开分享面板，可以复制楼层链接。' });
       }
@@ -1732,7 +1800,7 @@ export struct TopicPage {
         radiusVp: 22, lightId: 'reader_header_touch_light' }).width(88).height(44)
         .bindSheet($$this.showTopicOptions, this.topicOptionsSheet, { height: SheetSize.MEDIUM, dragBar: true,
           backgroundColor: $r('app.color.surface'), onDisappear: (): void => { this.showTopicOptions = false; } })
-    }.width('100%').height(this.topInset + 56).padding({ left: 8, right: 8, top: this.topInset })
+    }.width('100%').height(this.readerHeaderHeight).padding({ left: 8, right: 8, top: this.topInset })
       .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP])
       .backgroundColor(this.appearance.effectLevel === 0 || this.appearance.highContrast ?
         $r('app.color.surface') : $r('app.color.reading_glass_tint'))
@@ -1797,8 +1865,9 @@ export struct TopicPage {
       ReaderGlassSurface({ appearance: this.appearance, content: this.readerUnifiedControls, nativeBar: true, radiusVp: 26 })
         .height(52).width(this.readerSurfaceWidth).id('topic_reader_toolbar')
         .animation({ duration: this.appearance.reduceMotion ? 0 : 220, curve: Curve.EaseInOut })
+        // The two-way binding owns dismissal. A late onDisappear can otherwise close a reopened sheet.
         .bindSheet($$this.showJump, this.jumpSheet, { height: SheetSize.MEDIUM, dragBar: true,
-          backgroundColor: $r('app.color.surface'), onDisappear: (): void => { this.showJump = false; } })
+          backgroundColor: $r('app.color.surface') })
     }.width('100%').height(76).padding({ left: 16, right: 16 })
       .justifyContent(this.readerToolsVisible ? FlexAlign.Center : FlexAlign.End)
       .hitTestBehavior(HitTestMode.Transparent)
@@ -1941,7 +2010,7 @@ export struct TopicPage {
               }.width('100%')
             }
           }.width('100%').height('100%')
-            .contentStartOffset(this.topInset + 56).contentEndOffset(84 + this.bottomInset).cachedCount(3)
+            .contentStartOffset(this.readerHeaderHeight).contentEndOffset(84 + this.bottomInset).cachedCount(3)
             .scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true, effectEdge: EffectEdge.END })
             .onWillScroll((offset: number, state: ScrollState, source: ScrollSource): void => {
               this.readScroll(offset, state, source);
@@ -1997,6 +2066,7 @@ export struct TopicPage {
       .onHidden(() => { this.savePinnedFloor(); this.dismissEndFeedback(); this.scrollPolicy.reset(); this.showPicture = false;
         this.quoteRequest?.cancel(); this.quoteRequest = undefined; this.showFlag = false; this.flagTarget = undefined;
         this.showHistory = false; this.historyTarget = undefined;
+        this.replyAlignmentIndex = -1;
         this.hidden = true; this.syncReadingContext(); void this.flushReadingTimings(true);
         if (this.readTimer !== 0) { clearInterval(this.readTimer); this.readTimer = 0; }
         this.sharingPanelOpen = false; this.showTopicOptions = false;
