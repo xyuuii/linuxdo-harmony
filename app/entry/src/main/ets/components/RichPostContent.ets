@@ -394,9 +394,19 @@ struct PostContentImage {
   @Local bodyWidth: number = 320;
   @Local naturalWidth: number = 0;
   @Local naturalHeight: number = 0;
+  @Local requested: boolean = false;
+  private visible: boolean = false;
+
+  // One long post may contain many media blocks. Keep a visited block mounted
+  // so scrolling back to it does not restart the download or lose its size.
+  private visibilityChanged(visible: boolean): void {
+    this.visible = visible;
+    if (visible) { this.requested = true; }
+  }
 
   @Monitor('url', 'ownerId')
   imageChanged(): void {
+    this.requested = this.visible;
     this.naturalWidth = 0;
     this.naturalHeight = 0;
   }
@@ -409,15 +419,18 @@ struct PostContentImage {
   build() {
     Column() {
       Stack({ alignContent: Alignment.TopStart }) {
-        NativeForumImage({ url: this.url, fit: ImageFit.Contain, previewImageAspectRatio: 0,
-          accessibleLabel: this.description || '帖子图片', ownerId: this.ownerId,
-          onNaturalSize: (width: number, height: number): void => {
-            if (this.naturalWidth !== width || this.naturalHeight !== height) {
-              this.naturalWidth = width;
-              this.naturalHeight = height;
-            }
-          } })
-          .width('100%').height(this.imageLayout.imageHeight)
+        if (this.requested) {
+          NativeForumImage({ url: this.url, fit: ImageFit.Contain, previewImageAspectRatio: 0,
+            placeholderHeight: Math.min(this.imageLayout.previewHeight, 180),
+            accessibleLabel: this.description || '帖子图片', ownerId: this.ownerId,
+            onNaturalSize: (width: number, height: number): void => {
+              if (this.naturalWidth !== width || this.naturalHeight !== height) {
+                this.naturalWidth = width;
+                this.naturalHeight = height;
+              }
+            } })
+            .width('100%').height(this.imageLayout.imageHeight)
+        }
         if (this.imageLayout.cropped) {
           Row() {
             Text('长图 · 点击查看完整图片').fontSize(12).fontColor(Color.White).padding({ left: 12, right: 12 })
@@ -426,6 +439,7 @@ struct PostContentImage {
         }
       }.width(this.imageLayout.previewWidth).height(this.imageLayout.previewHeight).clip(true).borderRadius(8)
         .backgroundColor($r('app.color.selected_background'))
+        .onVisibleAreaChange([0.0], (visible: boolean): void => this.visibilityChanged(visible))
         .accessibilityText((this.description ? this.description + '，' : '') + '点击查看大图')
         .onClick((): void => this.onPicture(this.url))
     }.width('100%').alignItems(HorizontalAlign.Start)

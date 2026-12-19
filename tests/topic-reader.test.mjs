@@ -1332,3 +1332,99 @@ test('leaving or changing accounts cancels an outstanding detail read without co
     assert.deepEqual(page.posts, []);
   }
 });
+
+function openMediaFloor(rect) {
+  const state = readerRuntime();
+  const { page } = state;
+  const post = imagePost(7, '<img src="/uploads/7.png">');
+  page.rows = [{ post }];
+  page.posts = [post];
+  page.currentNumber = 7;
+  page.scroller.offset.yOffset = 2400;
+  page.scroller.moves = [];
+  page.scroller.getItemRect = index => index === 2 ? { ...rect } : { height: 0 };
+  page.scroller.scrollBy = (x, y) => page.scroller.moves.push([x, y]);
+  page.readerViewportChanged({ width: 0, height: 0 }, { width: 360, height: 700 });
+  page.picture('/uploads/7.png', post);
+  page.pictureVisibilityChanged();
+  return { ...state, close() { page.backFromViewer(); page.pictureVisibilityChanged(); } };
+}
+
+test('media: a reader drag in the close-layout window wins over the previous position', () => {
+  for (const source of [ScrollSource.DRAG, ScrollSource.FLING, ScrollSource.OTHER_USER_INPUT]) {
+    const { page, close, layout } = openMediaFloor({ width: 360, height: 510, y: 56 });
+    close();
+    page.readScroll(160, ScrollState.Scroll, source);
+    page.scroller.offset.yOffset += 160;
+    layout();
+    assert.equal(page.scroller.offset.yOffset, 2560);
+    assert.deepEqual(page.scroller.moves, []);
+    assert.deepEqual(page.scroller.indexCalls, []);
+  }
+});
+
+test('media: reflow inside the viewer restores the tapped floor below the reader header', () => {
+  const rect = { width: 360, height: 545, y: 56 };
+  const { page, layout, close, reads } = openMediaFloor(rect);
+  Object.assign(rect, { width: 720, height: 846, y: -140 });
+  page.readerViewportChanged({ width: 360, height: 700 }, { width: 780, height: 360 });
+  close();
+  page.readScroll(0, ScrollState.Scroll, ScrollSource.DRAG);
+  page.readScroll(2, ScrollState.Scroll, ScrollSource.SCROLLER);
+  layout();
+  assert.deepEqual(page.scroller.moves, [[0, -196]]);
+  assert.deepEqual(page.scroller.restores, []);
+  assert.deepEqual(page.scroller.indexCalls, []);
+  assert.deepEqual(reads, []);
+});
+
+test('media: a multi-screen floor preserves its relative reading point over rotation', () => {
+  const rect = { width: 360, height: 4943, y: -1094 };
+  const { page, layout, close } = openMediaFloor(rect);
+  const fraction = (336 - rect.y) / rect.height;
+  Object.assign(rect, { width: 720, height: 8557 });
+  page.readerViewportChanged({ width: 360, height: 700 }, { width: 780, height: 360 });
+  close();
+  layout();
+  assert.equal(page.scroller.moves.length, 1);
+  const restored = rect.y - page.scroller.moves[0][1];
+  assert.ok(Math.abs((166 - restored) / rect.height - fraction) < 0.0001);
+  assert.deepEqual(page.scroller.restores, []);
+});
+
+test('media: changed session, removed post, hidden route or a new selection invalidates the close callback', () => {
+  for (const interrupt of [
+    (page, session) => { session.user = { id: 9 }; },
+    page => { page.rows = []; },
+    page => { page.hidden = true; },
+    page => { page.foreground = false; },
+    page => { page.readerCovered = true; },
+    page => { page.pendingNumber = 9; },
+    page => { page.generation++; },
+    page => { page.picture('/uploads/other.png'); page.closeFromViewer(); },
+    page => { page.scroller.getItemRect = () => { throw Error('detached'); }; }
+  ]) {
+    const rect = { width: 360, height: 530, y: 56 };
+    const { page, session, layout, close } = openMediaFloor(rect);
+    close();
+    rect.y = 90;
+    interrupt(page, session);
+    layout();
+    assert.deepEqual(page.scroller.restores, [], interrupt.toString());
+    assert.deepEqual(page.scroller.moves, [], interrupt.toString());
+    assert.deepEqual(page.scroller.indexCalls, [], interrupt.toString());
+  }
+});
+
+test('media: a retained row needs no scroll, and a displaced row uses its current index', () => {
+  for (const displaced of [false, true]) {
+    const rect = { width: 360, height: 530, y: 56 };
+    const { page, layout, close } = openMediaFloor(rect);
+    close();
+    if (displaced) page.rows.unshift({ post: imagePost(1, 'earlier post') });
+    layout();
+    assert.deepEqual(page.scroller.restores, []);
+    assert.deepEqual(page.scroller.moves, []);
+    assert.deepEqual(page.scroller.indexCalls, displaced ? [[3, false, 'start']] : []);
+  }
+});

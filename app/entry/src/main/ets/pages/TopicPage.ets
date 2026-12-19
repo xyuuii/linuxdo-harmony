@@ -577,6 +577,11 @@ export struct TopicPage {
   private endHintTimer: number = 0;
   private readonly scrollPolicy: TopicScrollPolicy = new TopicScrollPolicy();
   private pictureScrollOffset: number = 0;
+  private picturePostId: number = 0;
+  private pictureRect: RectResult | undefined = undefined;
+  private pictureCenter: number = 0;
+  private readerCenter: number = 0;
+  private pictureRestoreRevision: number = 0;
   private pendingNumber: number = 0;
   private floorLayoutRevision: number = 0;
   private replyAlignmentIndex: number = -1;
@@ -766,11 +771,15 @@ export struct TopicPage {
   @Monitor('showPicture')
   pictureVisibilityChanged(): void {
     const visible: boolean = this.showPicture;
+    const revision: number = ++this.pictureRestoreRevision;
     if (!visible) {
+      const generation: number = this.generation;
+      const owner: number = this.session.user?.id || 0;
       setTimeout((): void => {
-        if (!this.showPicture && !this.hidden) {
-          this.scroller.scrollTo({ xOffset: 0, yOffset: this.pictureScrollOffset, animation: false });
-        }
+        if (revision !== this.pictureRestoreRevision || generation !== this.generation ||
+          owner !== (this.session.user?.id || 0) || this.hidden || !this.foreground || this.showPicture ||
+          this.readerCovered || this.pendingNumber > 0 || this.loading) { return; }
+        this.restorePicturePosition();
       }, 30);
     }
     try {
@@ -838,6 +847,9 @@ export struct TopicPage {
       this.reactionEmojiUrls = new Map<string, string>();
     }
     this.pictureScrollOffset = 0;
+    this.picturePostId = 0;
+    this.pictureRect = undefined;
+    this.pictureCenter = 0;
     this.showPicture = false;
     this.pictureUrl = '';
     this.pictureUrls = [];
@@ -922,6 +934,7 @@ export struct TopicPage {
   }
 
   private resetReaderControls(): void {
+    this.pictureRestoreRevision++;
     this.dismissEndFeedback();
     this.scrollPolicy.reset();
     this.toolbarExpanded = true;
@@ -947,6 +960,7 @@ export struct TopicPage {
     const userDriven: boolean = source === ScrollSource.DRAG || source === ScrollSource.FLING ||
       source === ScrollSource.OTHER_USER_INPUT;
     if (userDriven && Number.isFinite(offset) && offset !== 0 && !blocked) {
+      this.pictureRestoreRevision++;
       // A real drag supersedes a queued local jump. Keep an unresolved floor until
       // the viewport supplies a replacement, so its pin cannot fall back to #1.
       if (this.pendingNumber > 0 && (this.viewportAnchorNumber > 0 ||
@@ -1112,6 +1126,7 @@ export struct TopicPage {
   private readerViewportChanged(prev: SizeOptions, next: SizeOptions): void {
     const width: number = Number(next.width);
     const height: number = Number(next.height);
+    if (height > 0) { this.readerCenter = (this.readerHeaderHeight + height - this.bottomInset - 84) / 2; }
     if (!this.foreground || !this.readingViewportActive() || this.pendingNumber > 0 ||
       !(Number(prev.width) > 0 && Number(prev.height) > 0 && width > 0 && height > 0) ||
       (Number(prev.width) === width && Number(prev.height) === height)) { return; }
@@ -1559,6 +1574,34 @@ export struct TopicPage {
     });
   }
 
+  private restorePicturePosition(): void {
+    const before: RectResult | undefined = this.pictureRect;
+    try {
+      if (before && before.height > 0) {
+        const row: number = this.rows.findIndex((value: TopicTreeRow): boolean => value.post.id === this.picturePostId);
+        if (row < 0) { return; }
+        const now: RectResult = this.scroller.getItemRect(row + 2);
+        // Reflow can move the tapped row even when the absolute offset is unchanged.
+        if (now.height <= 0) {
+          this.scroller.scrollToIndex(row + 2, false, ScrollAlign.START);
+          return;
+        }
+        let top: number = before.y;
+        if (now.width !== before.width && this.pictureCenter > 0 && this.readerCenter > 0) {
+          // A tall floor can span many screens. Keep its middle reading point
+          // when rotating inside it, while a floor opened at its head stays at the head.
+          const fraction: number = (this.pictureCenter - before.y) / before.height;
+          top = before.y < this.readerHeaderHeight - 0.5 && fraction > 0 && fraction < 1 ?
+            this.readerCenter - now.height * fraction : Math.min(before.y, this.readerCenter);
+        }
+        const delta: number = now.y - top;
+        if (Number.isFinite(delta) && Math.abs(delta) > 0.5) { this.scroller.scrollBy(0, delta); }
+        return;
+      }
+      this.scroller.scrollTo({ xOffset: 0, yOffset: this.pictureScrollOffset, animation: false });
+    } catch { /* The list can detach while the viewer is closing. */ }
+  }
+
   private picture(url: string, post?: Post): void {
     const safe: string = postContentUrl(url);
     if (!safe.startsWith('https://')) { this.error = '无法查看不安全的图片地址。'; return; }
@@ -1568,7 +1611,17 @@ export struct TopicPage {
     this.pictureUrls = Array.from(new Set<string>(urls.concat([safe])));
     this.pictureInitialIndex = this.pictureUrls.indexOf(safe);
     this.pictureUrl = safe;
+    this.pictureRestoreRevision++;
     this.pictureScrollOffset = this.scroller.currentOffset().yOffset;
+    this.picturePostId = post?.id || 0;
+    this.pictureCenter = this.readerCenter;
+    this.pictureRect = undefined;
+    if (post) {
+      const row: number = this.rows.findIndex((value: TopicTreeRow): boolean => value.post.id === this.picturePostId);
+      if (row >= 0) {
+        try { this.pictureRect = this.scroller.getItemRect(row + 2); } catch { /* Use the saved offset. */ }
+      }
+    }
     this.dismissEndFeedback();
     this.scrollPolicy.reset();
     this.showPicture = true;

@@ -102,14 +102,17 @@ export struct ForumImageViewer {
   @Builder
   private picture(url: string, index: number) {
     Stack() {
-      NativeForumImage({ url: url, fit: ImageFit.Contain, ownerId: this.ownerId,
-        accessibleLabel: `帖子图片 ${index + 1}`, previewImageAspectRatio: 0,
-        onNaturalSize: (width: number, height: number): void => { this.naturalSize(index, width, height); } })
-        .width('100%').height('100%')
-        .scale({ x: index === this.currentIndex ? this.scaleValue : 1,
-          y: index === this.currentIndex ? this.scaleValue : 1 })
-        .translate({ x: index === this.currentIndex ? this.offsetX : 0,
-          y: index === this.currentIndex ? this.offsetY : 0 })
+      // A non-looping Swiper may still construct the opposite end at startup.
+      if (Math.abs(index - this.currentIndex) <= 1 || this.imageSizes[index] !== undefined) {
+        NativeForumImage({ url: url, fit: ImageFit.Contain, ownerId: this.ownerId,
+          accessibleLabel: `帖子图片 ${index + 1}`, previewImageAspectRatio: 0,
+          onNaturalSize: (width: number, height: number): void => { this.naturalSize(index, width, height); } })
+          .width('100%').height('100%')
+          .scale({ x: index === this.currentIndex ? this.scaleValue : 1,
+            y: index === this.currentIndex ? this.scaleValue : 1 })
+          .translate({ x: index === this.currentIndex ? this.offsetX : 0,
+            y: index === this.currentIndex ? this.offsetY : 0 })
+      }
     }.width('100%').height('100%').clip(true)
       .id(`viewer_image_${index}`)
       .gesture(GestureGroup(GestureMode.Exclusive,
