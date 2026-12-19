@@ -1361,7 +1361,8 @@ export struct TopicPage {
   }
 
   private async quotePost(post: Post): Promise<void> {
-    if (!this.signedIn() || !this.topic?.canReply || this.writeBusy || this.hidden) { return; }
+    if (!this.signedIn() || !this.topic?.canReply || this.writeBusy || this.hidden ||
+      this.topic.id !== this.topicId || (post.topicId > 0 && post.topicId !== this.topicId)) { return; }
     this.quoteRequest?.cancel();
     const cancellation: RequestCancellation = new RequestCancellation();
     this.quoteRequest = cancellation;

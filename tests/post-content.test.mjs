@@ -295,9 +295,9 @@ function composerRuntime() {
   // for each fixture. Native preferences and file-picker access stay forbidden.
   const draftRepository = load(withoutImports(source('services/DraftRepository')));
   const api = {
-    async fetchTopic(...args) { calls.push({ method: 'fetchTopic', args }); return { canReply: true }; },
+    async fetchTopic(...args) { calls.push({ method: 'fetchTopic', args }); return { id: args[0], canReply: true }; },
     async fetchPosts(...args) { calls.push({ method: 'fetchPosts', args }); return []; },
-    async createPost(...args) { calls.push({ method: 'createPost', args }); return { postNumber: 23 }; },
+    async createPost(...args) { calls.push({ method: 'createPost', args }); return { id: 8023, topicId: args[0], postNumber: 23 }; },
     async updatePost(...args) { calls.push({ method: 'updatePost', args }); return { postNumber: 1 }; },
     async uploadFile(...args) {
       calls.push({ method: 'uploadFile', args });

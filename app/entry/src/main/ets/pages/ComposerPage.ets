@@ -79,6 +79,8 @@ export struct ComposerPage {
   @Local attachments: DraftAttachment[] = [];
   @Local showEmoji: boolean = false;
   @Local saveMessage: string = '';
+  @Local saveFailed: boolean = false;
+  private draftRevision: number = 0;
   @Local previewing: boolean = false;
   @Local previewBusy: boolean = false;
   @Local previewCooked: string = '';
@@ -89,7 +91,7 @@ export struct ComposerPage {
   private draftKey: string = '';
   private store: preferences.Preferences | undefined = undefined;
   private saveTimer: number = -1;
-  private prepareGeneration: number = 0;
+  @Local prepareGeneration: number = 0;
   private writeRequest: RequestCancellation | undefined = undefined;
   private presentationActive: boolean = false;
   private submissionSucceeded: boolean = false;
@@ -175,7 +177,7 @@ export struct ComposerPage {
       this.submitting = false;
       this.closingDraft = false;
       this.topicTitle = '';
-      this.saveMessage = '';
+      this.saveMessage = ''; this.saveFailed = false;
       this.draftLoaded = false;
       this.draftKey = '';
       this.store = undefined;
@@ -192,7 +194,15 @@ export struct ComposerPage {
   }
 
   @Monitor('session.foreground')
-  previewForegroundChanged(): void { if (!this.session.foreground) { this.cancelPreview(true); } }
+  previewForegroundChanged(): void {
+    if (this.session.foreground) { return; }
+    this.cancelPreview(true);
+    if (this.saveTimer >= 0 && this.presentationActive && !this.submitting && !this.closingDraft) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = -1;
+      void this.saveDraft();
+    }
+  }
 
   private cancelPreview(returnToEditing: boolean): void {
     this.previewRequest?.cancel(); this.previewRequest = undefined;
@@ -292,8 +302,10 @@ export struct ComposerPage {
       this.ownerId <= 0 || this.session.user?.id !== this.ownerId) { return; }
     this.initialQuoteApplied = true;
     const quote: string = this.initialQuote.trim();
-    if (!quote) { return; }
-    this.draft = `${this.draft.trimEnd()}${this.draft.trim() ? '\n\n' : ''}${quote}\n\n`;
+    if (!quote || this.draft.trimEnd().endsWith(quote)) { return; }
+    // Preserve Markdown hard breaks and existing blank lines verbatim.
+    const separator: string = !this.draft || this.draft.endsWith('\n\n') ? '' : this.draft.endsWith('\n') ? '\n' : '\n\n';
+    this.draft = this.draft + separator + quote + '\n\n';
     this.scheduleDraftSave();
   }
 
@@ -308,7 +320,16 @@ export struct ComposerPage {
       if (userId <= 0) { throw new Error(this.creatingTopic ? '请登录后再发表话题。' : '请登录后再回复或编辑。'); }
       const key: string = this.creatingTopic ? `draft_topic_${userId}` : `draft_${userId}_${this.topicId}_${this.replyTo}_${this.postId}`;
       const alreadyLoaded: boolean = this.draftLoaded && this.ownerId === userId && this.draftKey === key;
-      if (!alreadyLoaded) { this.draftLoaded = false; }
+      if (!alreadyLoaded) {
+        if (this.ownerId === userId && this.draftKey && this.draftKey !== key) { this.initialQuoteApplied = false; }
+        this.draftLoaded = false;
+        this.draftRevision = 0;
+        this.store = undefined;
+        this.saveFailed = false; this.saveMessage = '';
+        this.draft = ''; this.initialRaw = ''; this.topicTitle = '';
+        this.newTopicTitle = ''; this.categoryId = 0; this.tagsText = '';
+        this.categories = []; this.attachments = []; this.permitted = false;
+      }
       this.ownerId = userId;
       this.draftKey = key;
       if (this.creatingTopic) {
@@ -320,12 +341,13 @@ export struct ComposerPage {
       } else {
         const topic: TopicDetail = await forumApi.fetchTopic(this.topicId, this.replyTo || 1);
         if (request !== this.prepareGeneration || this.session.user?.id !== this.ownerId) { return; }
+        if (topic.id !== this.topicId) { throw new Error('话题不匹配，请返回后重新打开。'); }
         this.topicTitle = topic.title;
         if (this.postId > 0) {
           const posts: Post[] = await forumApi.fetchPosts(this.topicId, [this.postId]);
           if (request !== this.prepareGeneration || this.session.user?.id !== this.ownerId) { return; }
           const post: Post | undefined = posts.find((item: Post): boolean => item.id === this.postId);
-          if (post === undefined || post.topicId !== this.topicId || !post.canEdit) {
+          if (post === undefined || post.topicId !== this.topicId || post.postNumber !== this.replyTo || !post.canEdit) {
             throw new Error('当前账号没有编辑这条内容的权限。');
           }
           const raw: string = await forumApi.fetchPostRaw(this.postId);
@@ -354,6 +376,7 @@ export struct ComposerPage {
         if (request !== this.prepareGeneration || this.session.user?.id !== this.ownerId) { return; }
         this.store = undefined;
         this.draft = this.initialRaw;
+        this.saveFailed = true;
         this.saveMessage = '当前草稿暂时无法保存到本机';
       }
       if (request !== this.prepareGeneration || this.session.user?.id !== this.ownerId) { return; }
@@ -367,8 +390,20 @@ export struct ComposerPage {
     finally { if (request === this.prepareGeneration) { this.loading = false; } }
   }
 
+  // An input event may arrive after the native sheet has closed or changed owner.
+  private bindInput(change: (value: string) => void): (value: string) => void {
+    const generation: number = this.prepareGeneration;
+    return (value: string): void => {
+      if (generation === this.prepareGeneration && this.presentationActive && this.draftLoaded &&
+        this.session.user?.id === this.ownerId && !this.closingDraft && !this.submitting) {
+        change(value);
+      }
+    };
+  }
+
   private changeDraft(value: string): void {
-    if (value !== this.draft) { this.cancelPreview(true); }
+    if (value === this.draft) { return; }
+    this.cancelPreview(true);
     this.draft = value;
     this.scheduleDraftSave();
   }
@@ -392,12 +427,17 @@ export struct ComposerPage {
 
   private scheduleDraftSave(): void {
     if (this.saveTimer >= 0) { clearTimeout(this.saveTimer); }
-    this.saveTimer = setTimeout((): void => { this.saveDraft(); }, 450);
+    this.draftRevision++;
+    if (!this.saveFailed) { this.saveMessage = ''; }
+    this.saveTimer = setTimeout((): void => { this.saveTimer = -1; void this.saveDraft(); }, 450);
   }
 
   private async saveDraft(): Promise<boolean> {
     if (!this.draftLoaded || !this.draftKey || this.store === undefined ||
       this.submissionSucceeded || this.discardedDraft) { return false; }
+    const revision: number = this.draftRevision;
+    // Reading the existing server text is not an edit.
+    if (!this.creatingTopic && this.draft === this.initialRaw && this.attachments.length === 0 && revision === 0) { return true; }
     const key: string = this.draftKey;
     const generation: number = this.prepareGeneration;
     const target: DraftTarget | undefined = parseDraftTarget(key, this.ownerId);
@@ -406,8 +446,9 @@ export struct ComposerPage {
       tags: this.tagsText, raw: this.draft };
     const value: string = this.creatingTopic ? JSON.stringify(topicDraft) : this.draft;
     const store: preferences.Preferences = this.store;
-    const empty: boolean = this.creatingTopic && !this.newTopicTitle.trim() && !this.draft.trim() &&
-      !this.tagsText.trim() && this.categoryId === 0 && this.attachments.length === 0;
+    const empty: boolean = this.attachments.length === 0 && (this.creatingTopic ?
+      !this.newTopicTitle.trim() && !this.draft.trim() && !this.tagsText.trim() && this.categoryId === 0 :
+      this.postId > 0 && this.draft === this.initialRaw && !this.submitting);
     try {
       await writeLocalDraft(key, async (): Promise<void> => {
         if (empty) {
@@ -421,12 +462,16 @@ export struct ComposerPage {
         }
         await store.flush();
       });
-      if (generation === this.prepareGeneration && key === this.draftKey) {
+      if (generation === this.prepareGeneration && key === this.draftKey && revision === this.draftRevision) {
+        this.saveFailed = false;
         this.saveMessage = empty ? '' : '草稿已保存在本机';
       }
       return true;
     } catch {
-      if (generation === this.prepareGeneration && key === this.draftKey) { this.saveMessage = '当前草稿暂时无法保存到本机'; }
+      if (generation === this.prepareGeneration && key === this.draftKey && revision === this.draftRevision) {
+        this.saveFailed = true;
+        this.saveMessage = '当前草稿暂时无法保存到本机';
+      }
       return false;
     }
   }
@@ -551,10 +596,12 @@ export struct ComposerPage {
       } else {
         const topic: TopicDetail = await forumApi.fetchTopic(this.topicId, this.replyTo || 1, cancellation);
         ensureOwner();
+        if (topic.id !== this.topicId) { throw new Error('话题不匹配，请返回后重新打开。'); }
         if (this.postId > 0) {
           const posts: Post[] = await forumApi.fetchPosts(this.topicId, [this.postId], cancellation);
           ensureOwner();
-          if (!posts.some((post: Post): boolean => post.id === this.postId && post.topicId === this.topicId && post.canEdit)) {
+          if (!posts.some((post: Post): boolean => post.id === this.postId && post.topicId === this.topicId &&
+            post.postNumber === this.replyTo && post.canEdit)) {
             throw new Error('当前账号已无权编辑此内容。');
           }
         } else if (!topic.canReply) { throw new Error('该话题已关闭，或当前账号已无回复权限。'); }
@@ -579,6 +626,13 @@ export struct ComposerPage {
       } else {
         const post: Post = this.postId > 0 ? await forumApi.updatePost(this.postId, this.draft, cancellation) :
           await forumApi.createPost(this.topicId, this.draft, this.replyTo > 0 ? this.replyTo : undefined, cancellation);
+        // Confirm the receipt belongs to this editor before removing its draft.
+        if (!Number.isSafeInteger(post.id) || post.id <= 0 || post.topicId !== this.topicId ||
+          !Number.isSafeInteger(post.postNumber) || post.postNumber <= 0 ||
+          (this.postId > 0 && (post.id !== this.postId || post.postNumber !== this.replyTo)) ||
+          (this.postId === 0 && this.replyTo > 0 && post.replyToPostNumber > 0 && post.replyToPostNumber !== this.replyTo)) {
+          throw new Error('提交结果未确认，请先回到话题核对，避免重复提交。');
+        }
         submittedPostNumber = post.postNumber;
       }
       ensureOwner();
@@ -606,11 +660,13 @@ export struct ComposerPage {
       this.newTopicTitle = '';
       this.categoryId = 0;
       this.tagsText = '';
+      const message: string = created !== undefined ? (created.queued ? '话题已提交，等待审核后显示' : '话题已发表') :
+        (this.postId > 0 ? '修改已保存' : '回复已发表');
+      try { this.getUIContext().getPromptAction().showToast({ message: message }); }
+      catch { /* A detached prompt host cannot invalidate the server receipt. */ }
       if (created !== undefined) {
-        this.getUIContext().getPromptAction().showToast({ message: created.queued ? '话题已提交，等待审核后显示' : '话题已发表' });
         if (!created.queued) { this.onTopicCreated(created.topicId, created.postNumber); }
       } else {
-        this.getUIContext().getPromptAction().showToast({ message: this.postId > 0 ? '修改已保存' : '回复已发表' });
         this.onSubmitted(submittedPostNumber);
       }
       this.onDone();
@@ -719,7 +775,7 @@ export struct ComposerPage {
         .borderRadius(0).padding({ left: 0, right: 0 }).maxLength(255)
         .enabled(this.permitted && !this.loading && !this.submitting && !this.picking)
         .onFocus((): void => { this.showEmoji = false; })
-        .onChange((value: string): void => { this.changeTopicTitle(value); }).id('composer_topic_title')
+        .onChange(this.bindInput((value: string): void => { this.changeTopicTitle(value); })).id('composer_topic_title')
       Divider().color($r('app.color.divider')).strokeWidth(0.5)
       Row({ space: 8 }) {
         Text('分类').fontSize(13).fontColor($r('app.color.text_secondary'))
@@ -735,7 +791,7 @@ export struct ComposerPage {
         .backgroundColor(Color.Transparent).borderRadius(0).padding({ left: 0, right: 0 }).maxLength(512)
         .enabled(this.permitted && !this.loading && !this.submitting && !this.picking)
         .onFocus((): void => { this.showEmoji = false; })
-        .onChange((value: string): void => { this.changeTags(value); }).id('composer_topic_tags')
+        .onChange(this.bindInput((value: string): void => { this.changeTags(value); })).id('composer_topic_tags')
       Divider().color($r('app.color.divider')).strokeWidth(0.5)
     }.width('100%')
   }
@@ -765,9 +821,9 @@ export struct ComposerPage {
   @Builder
   editorFeedback() {
     if (this.loading) { LoadingProgress().width(24).height(24) }
-    if (this.error) {
+    if (this.error || (this.replySheet && this.saveFailed)) {
       Column({ space: 6 }) {
-        Text(this.error).fontSize(13).fontColor($r('app.color.text_primary')).width('100%').maxLines(this.creatingTopic ? 3 : 2)
+        Text(this.error || this.saveMessage).fontSize(13).fontColor($r('app.color.text_primary')).width('100%').maxLines(this.creatingTopic ? 3 : 2)
           .minFontSize('12vp').maxFontSize(13).textOverflow({ overflow: TextOverflow.Ellipsis })
           .constraintSize({ maxHeight: this.replySheet && this.keyboardVisible ? 32 : 96 })
         if (!this.permitted) {
@@ -887,7 +943,7 @@ export struct ComposerPage {
   @Builder
   replyHeader() {
     Row({ space: 4 }) {
-      Text(this.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+      Text(this.topicTitle ? this.title + ' · ' + this.topicTitle : this.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
         .minFontSize('12vp').maxFontSize(16).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1).id('composer_sheet_title')
       Button(this.previewing ? '编辑' : '预览', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(44).fontSize(14)
@@ -974,7 +1030,7 @@ export struct ComposerPage {
           .backgroundColor(Color.Transparent).borderRadius(0).padding({ top: 8, bottom: 8, left: 0, right: 0 })
           .layoutWeight(1).width('100%').maxLength(65536).enabled(this.permitted && !this.loading && !this.submitting)
           .onFocus((): void => { this.showEmoji = false; this.topicFieldsExpanded = false; })
-          .onChange((value: string): void => { this.changeDraft(value); }).id('composer_text_area')
+          .onChange(this.bindInput((value: string): void => { this.changeDraft(value); })).id('composer_text_area')
         this.attachmentList()
         if (this.saveMessage) { Text(this.saveMessage).fontSize(11).fontColor($r('app.color.text_secondary')).width('100%') }
       } else {
@@ -986,7 +1042,7 @@ export struct ComposerPage {
           .layoutWeight(1).width('100%')
           .maxLength(65536).enabled(this.permitted && !this.loading && !this.submitting)
           .onFocus((): void => { this.showEmoji = false; })
-          .onChange((value: string): void => { this.changeDraft(value); }).id('composer_text_area')
+          .onChange(this.bindInput((value: string): void => { this.changeDraft(value); })).id('composer_text_area')
         this.attachmentList()
       }
       if (!this.previewing && this.showEmoji && (!this.replySheet || !this.keyboardVisible)) { this.emojiPalette() }

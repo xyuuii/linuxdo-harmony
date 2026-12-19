@@ -79,9 +79,9 @@ function runtime({ delayedGet = false, creatingTopic = false, savedDraft } = {})
     async delete(draftKey) { saved.delete(draftKey); }
   };
   const api = {
-      async fetchTopic() {
+      async fetchTopic(topicId) {
         assert.equal(creatingTopic, false, 'New-topic preparation and submission must never request topic 0.');
-        return { title: 'fixture topic', canReply: true };
+        return { id: topicId, title: 'fixture topic', canReply: true };
       },
       async fetchCreateTopicCategories(request) { categoryReads.push(request); return permissions.categories; },
       async createTopic(title, raw, categoryId, tags, request) {
@@ -90,7 +90,7 @@ function runtime({ delayedGet = false, creatingTopic = false, savedDraft } = {})
       },
       async createPost(topicId, raw, replyTo, request) {
         writes.push({ topicId, raw, replyTo, request });
-        return { postNumber: 9 };
+        return { id: 501, topicId: 100, postNumber: 9, replyToPostNumber: 0 };
       },
       fetchPosts: forbidden, fetchPostRaw: forbidden, updatePost: forbidden, uploadFile: forbidden
   };
@@ -661,7 +661,7 @@ test('recovery: double submit and explicit retry after offline failure upload th
   page.attachments = [{ id: 'a', uri: 'mock://photo', name: 'a.png', mime: 'image/png', size: 2 }];
   page.attachmentBytes = async () => new ArrayBuffer(2);
   api.uploadFile = async () => { uploads++; return { fileName: 'a.png', width: 2, height: 2, shortUrl: 'upload://mock' }; };
-  api.createPost = async () => { if (++posts === 1) throw new Error('offline'); return { postNumber: 9 }; };
+  api.createPost = async () => { if (++posts === 1) throw new Error('offline'); return { id: 501, topicId: 100, postNumber: 9, replyToPostNumber: 0 }; };
   await Promise.all([page.submit(), page.submit()]);
   assert.equal(uploads, 1); assert.equal(posts, 1);
   assert.match(saved.get(key), /upload:\/\/mock/);
@@ -759,4 +759,198 @@ test('recovery: discard failure keeps the editor, and stale completion cannot cl
   release(); await settle();
   assert.equal(page.draft, 'owner 8');
   assert.equal(saved.get(key), 'owner 8'); assert.deepEqual(done, []);
+});
+
+async function openFloor({ edit=false, quote='', saved='' }={}) {
+  const state=runtime();
+  const {page,api}=state;
+  page.replyTo=7;
+  page.postId=edit?401:0;
+  page.initialQuote=quote;
+  state.key='draft_7_100_7_'+page.postId;
+  if (saved) state.saved.set(state.key,saved);
+  api.fetchTopic=async topicId=>({id:topicId,title:'主题 '+topicId,canReply:true});
+  api.fetchPosts=async()=>[{id:401,topicId:100,postNumber:7,canEdit:true}];
+  api.fetchPostRaw=async()=>'已公开的原文';
+  page.presentationShown(); await settle();
+  return state;
+}
+
+const floorQuote='[quote="reader, post:7, topic:100"]\n原楼层\n[/quote]';
+
+test('integrity: different topic on the same floor never submits the previous edit text', async () => {
+  const {page,saved}=await openFloor({edit:true});
+  page.changeDraft('第一篇的修改');
+  page.presentationHidden(); await settle();
+  page.topicId=101; page.postId=0;
+  page.presentationShown(); await settle();
+  assert.equal(page.draft,'');
+  assert.equal(page.initialRaw,'');
+  assert.equal(page.canSubmit,false);
+  assert.equal(saved.get('draft_7_100_7_401'),'第一篇的修改');
+});
+
+test('integrity: closing an unchanged edit creates no private copy of the published post', async () => {
+  const {page,saved,key}=await openFloor({edit:true});
+  page.requestClose(); await settle();
+  assert.equal(saved.has(key),false);
+  assert.equal(saved.has(draftRepository.draftMetadataKey(key)),false);
+});
+
+test('integrity: reopening the same quote leaves a saved quote and its whitespace unchanged', async () => {
+  const saved='手写段落  \n\n'+floorQuote+'\n\n';
+  const {page}=await openFloor({quote:floorQuote,saved});
+  assert.equal(page.draft,saved);
+});
+
+test('integrity: adding a quote preserves existing trailing Markdown and appends exactly once', async () => {
+  const saved='原有的 Markdown  \n\n\n';
+  const {page}=await openFloor({quote:floorQuote,saved});
+  assert.equal(page.draft,saved+floorQuote+'\n\n');
+});
+
+test('integrity: pasted text is queued for storage on background before the debounce timer fires', async () => {
+  const {page,saved,session,key,timers,writes}=await openFloor();
+  const pasted='仅在内存构造的文本\n\n🙂\n代码  ';
+  page.changeDraft(pasted);
+  session.foreground=false; page.previewForegroundChanged();
+  await settle();
+  assert.equal(saved.get(key),pasted);
+  assert.equal(timers.size,0);
+  assert.equal(writes.length,0);
+});
+
+test('integrity: a completed older flush never reports a newer draft as saved', async () => {
+  const {page,store,key}=await openFloor();
+  const release=blockedWrite(store,key);
+  page.changeDraft('第一稿'); const saving=page.saveDraft();
+  page.changeDraft('第二稿'); release(); await saving;
+  assert.notEqual(page.saveMessage,'草稿已保存在本机');
+  await page.saveDraft();
+  assert.equal(page.saveMessage,'草稿已保存在本机');
+});
+
+test('integrity: ambiguous or mismatched reply receipts cannot clear or redirect a draft', async () => {
+  for (const patch of [{topicId:101},{postNumber:0},{postNumber:2.5},{replyToPostNumber:8},{id:0}]) {
+    const {page,api,saved,key,writes,submitted,done}=await openFloor();
+    api.createPost=async(...values)=>{writes.push(values); return {id:888,topicId:100,postNumber:19,replyToPostNumber:7,...patch};};
+    page.changeDraft('有待确认的回复');
+    await page.submit(); await settle();
+    assert.equal(writes.length,1);
+    assert.equal(page.submissionSucceeded,false,JSON.stringify(patch));
+    assert.deepEqual(submitted,[]);
+    assert.deepEqual(done,[]);
+    assert.equal(saved.get(key),'有待确认的回复');
+    assert.match(page.error,/未确认|无法确认/);
+    page.presentationHidden(); await settle();
+    page.presentationShown(); await settle();
+    assert.equal(page.draft,'有待确认的回复');
+    assert.equal(writes.length,1);
+  }
+});
+
+test('integrity: a receipt for a different edit cannot delete the draft of the original floor', async () => {
+  for(const patch of [{id:402},{topicId:101},{postNumber:8}]) {
+    const {page,api,saved,key,submitted}=await openFloor({edit:true});
+    api.updatePost=async()=>({id:401,topicId:100,postNumber:7,...patch});
+    page.changeDraft('还没有确认的修改'); await page.submit();
+    assert.equal(saved.get(key),'还没有确认的修改');
+    assert.deepEqual(submitted,[]);
+  }
+});
+
+test('integrity: transient UI feedback failure cannot turn a confirmed reply into a retry', async () => {
+  const {page,api,done,submitted,saved,key}=await openFloor();
+  api.createPost=async()=>({id:888,topicId:100,postNumber:19,replyToPostNumber:7});
+  page.getUIContext=()=>({getPromptAction:()=>({showToast:()=>{throw new Error('host detached');}})});
+  page.changeDraft('确认成功'); await page.submit();
+  assert.deepEqual(submitted,[19]); assert.equal(done.length,1);
+  assert.equal(saved.has(key),false);
+});
+
+test('integrity: two topic reply drafts survive paste-close, reopen and an unknown result without automatic replay', async () => {
+  const {page,api,session,saved,dialogs,writes}=await openFloor();
+  const parts=['主题甲\n合成粘贴  ','主题乙\n🙂\n段落'];
+  for (let n=0;n<2;n++) {
+    if (n) { page.topicId=101; page.presentationShown(); await settle(); }
+    page.changeDraft(parts[n]); page.requestClose(); dialogs[n].primaryButton.action(); await settle();
+    assert.equal(saved.get('draft_7_'+(100+n)+'_7_0'),parts[n]);
+  }
+  page.topicId=100; page.presentationShown(); await settle();
+  assert.equal(page.draft,parts[0]);
+  api.createPost=async(...args)=>{writes.push(args); throw new cancellation.ForumApiError(cancellation.ForumErrorKind.UnknownResult,0,'回复结果未确认');};
+  await page.submit();
+  assert.equal(page.draft,parts[0]);
+  assert.match(page.error,/未确认/);
+  page.changeDraft('继续修改'); page.presentationHidden(); await settle();
+  page.presentationShown(); await settle();
+  assert.equal(page.draft,'继续修改'); assert.equal(writes.length,1);
+  assert.deepEqual(writes[0].slice(0,3),[100,parts[0],7]);
+  session.user={id:9}; session.revision++; page.accountChanged();
+  assert.equal(page.draft,''); assert.equal(saved.get('draft_7_100_7_0'),'继续修改');
+  assert.equal(saved.get('draft_7_101_7_0'),parts[1]);
+  assert.equal(writes.length,1);
+});
+
+test('integrity: a permission response for another topic or edit floor blocks the write and keeps the text', async () => {
+  for (const edit of [false,true]) {
+    const {page,api,saved,key,writes}=await openFloor({edit});
+    if (edit) {
+      api.fetchPosts=async()=>[{id:401,postNumber:8,topicId:100,canEdit:true}];
+      api.updatePost=async(...values)=>{writes.push(values); return {id:401,topicId:100,postNumber:7};};
+    } else {
+      api.fetchTopic=async()=>({id:101,title:'别的主题',canReply:true});
+    }
+    page.changeDraft('不应提交到别处'); await page.submit();
+    assert.equal(writes.length,0);
+    assert.equal(saved.get(key),'不应提交到别处');
+  }
+});
+
+function editorCallback(page, method) {
+  const component=source('pages/ComposerPage');
+  const line=component.split('\n').find(line=>line.includes('.onChange(') && line.includes('this.'+method+'(value)'));
+  assert.ok(line);
+  const binding=line.slice(line.indexOf('.onChange(')+10,line.indexOf(').id('));
+  const compiled=load('export function handler() {return '+binding+';}');
+  return compiled.handler.call(page);
+}
+test('integrity: old input callbacks cannot put private text back after the account changes', async () => {
+  const {page,session,saved}=runtime({creatingTopic:true});
+  page.presentationShown();await settle();
+  const handlers=['changeDraft','changeTags','changeTopicTitle'].map(name=>editorCallback(page,name));
+  session.user={id:9};session.revision++;page.accountChanged();
+  for(const handler of handlers) handler('旧输入');
+  assert.deepEqual([page.draft,page.tagsText,page.newTopicTitle],['','','']);
+  assert.equal(saved.has('draft_topic_9'),false);
+});
+test('integrity: a delayed paste callback from a dismissed sheet cannot overwrite another topic', async () => {
+  const {page,saved}=await openFloor();
+  const old=editorCallback(page,'changeDraft');
+  old('主题甲的回复');
+  page.presentationHidden();await settle();
+  page.topicId=101;page.presentationShown();await settle();
+  editorCallback(page,'changeDraft')('主题乙的回复');
+  old('主题甲的迟到输入');
+  page.presentationHidden();await settle();
+  assert.equal(saved.get('draft_7_100_7_0'),'主题甲的回复');
+  assert.equal(saved.get('draft_7_101_7_0'),'主题乙的回复');
+});
+
+test('integrity: a completed edit removes only the target while an undo removes its provisional copy', async () => {
+  for (const submit of [true,false]) {
+    const {page,api,saved,key,submitted,replyKey}=await openFloor({edit:true});
+    const body=editorCallback(page,'changeDraft');
+    body('临时改写'); await page.saveDraft();
+    assert.equal(saved.get(key),'临时改写');
+    if (submit) {
+      api.updatePost=async(id,raw)=>{assert.equal(id,401);assert.equal(raw,'临时改写');return {id,topicId:100,postNumber:7};};
+      await page.submit();assert.deepEqual(submitted,[7]);
+    } else {
+      body('已公开的原文');page.requestClose();await settle();
+      assert.deepEqual(submitted,[]);
+    }
+    assert.equal(saved.has(key),false);
+    assert.equal(saved.get(replyKey),'previously saved draft');
+  }
 });

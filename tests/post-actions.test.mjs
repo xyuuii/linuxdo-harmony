@@ -334,3 +334,12 @@ test('quote preparation respects reply permission and discards stale, covered-na
   await failure.page.quotePost(basePost);
   assert.equal(failure.quotes.length, 0); assert.deepEqual(failure.messages, ['Fixture original unavailable']);
 });
+
+test('integrity: a stale quote source cannot become a different topic’s reply target', async () => {
+  const { page,calls,quotes }=readerActions();
+  const foreign={...basePost,topicId:99,raw:'不是当前话题的原文',username:'reader'};
+  await page.quotePost(foreign);
+  await page.quotePost({...foreign,raw:''});
+  assert.equal(quotes.length,0);
+  assert.equal(calls.length,0);
+});
