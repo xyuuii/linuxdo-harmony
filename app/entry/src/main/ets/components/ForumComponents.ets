@@ -107,7 +107,7 @@ export struct PinnedTopicsBlock {
         if (this.items.length > PINNED_PREVIEW_COUNT) {
           Button(this.expanded ? '收起' : `展开 ${this.items.length} 条`, { type: ButtonType.Normal })
             .fontSize(12).fontColor($r('app.color.accent')).backgroundColor(Color.Transparent)
-            .height(36).padding({ left: 8, right: 0 }).id('pinned_topics_toggle')
+            .height(44).padding({ left: 8, right: 0 }).id('pinned_topics_toggle')
             .accessibilityText(this.expanded ? '收起置顶话题' : `展开全部 ${this.items.length} 条置顶话题`)
             .onClick(() => { this.expanded = !this.expanded; })
         }

@@ -1,3 +1,4 @@
+import { TOPIC_COLUMN_WIDTH } from '../services/ReadingPreferences';
 import { parseTopicLink, TopicLink } from '../services/TopicLink';
 import { TopicPin, TopicPins } from '../services/TopicPins';
 import { ReaderGlassSurface } from '../components/ReaderGlassSurface';
@@ -582,6 +583,7 @@ export struct TopicPage {
   private restoreOwnerPin: boolean = false;
   private preserveRequestedFloor: boolean = false;
   private viewportAnchorNumber: number = 0;
+  private settledFloor: number = 0;
   private generation: number = 0;
   private entered: boolean = false;
   private lastInputNumber: number = 1;
@@ -819,7 +821,7 @@ export struct TopicPage {
     this.resetReadingIdentity();
     this.quoteRequest?.cancel(); this.quoteRequest = undefined; this.showFlag = false; this.flagTarget = undefined;
     this.showHistory = false; this.historyTarget = undefined;
-    this.preserveRequestedFloor = false; this.viewportAnchorNumber = 0;
+    this.settledFloor = 0; this.preserveRequestedFloor = false; this.viewportAnchorNumber = 0;
     this.resetReaderControls();
     this.pendingVisibleReload = 0;
     this.writeRequest?.cancel();
@@ -949,6 +951,7 @@ export struct TopicPage {
         this.posts.some((post: Post): boolean => post.postNumber === this.pendingNumber))) {
         this.releasePendingFloor();
       }
+      this.settledFloor = 0;
       this.replyAlignmentIndex = -1;
       this.preserveRequestedFloor = false;
       this.applyViewportReadingAnchor();
@@ -971,7 +974,10 @@ export struct TopicPage {
   }
 
   private settleReaderScroll(): void {
-    if (this.foreground && this.readingViewportActive()) { this.savePinnedFloor(); }
+    if (this.foreground && this.readingViewportActive()) {
+      if (this.pendingNumber === 0) { this.settledFloor = this.currentNumber; }
+      this.savePinnedFloor();
+    }
     this.scrollPolicy.reset();
     if (this.endFeedbackProgress <= 0 || this.hidden || this.showPicture || !this.topicEnded) { return; }
     if (this.appearance.reduceMotion) { this.endFeedbackProgress = 1; }
@@ -1098,6 +1104,29 @@ export struct TopicPage {
         this.scroller.scrollBy(0, delta);
       }
     } catch { /* The list can detach between visibility and measurement. */ }
+  }
+
+  // The new center index can arrive before onSizeChange. Reflow is not a reading gesture.
+  private readerViewportChanged(prev: SizeOptions, next: SizeOptions): void {
+    const width: number = Number(next.width);
+    const height: number = Number(next.height);
+    if (!this.foreground || !this.readingViewportActive() || this.pendingNumber > 0 ||
+      !(Number(prev.width) > 0 && Number(prev.height) > 0 && width > 0 && height > 0) ||
+      (Number(prev.width) === width && Number(prev.height) === height)) { return; }
+    const floor: number = this.preserveRequestedFloor ? this.currentNumber : this.settledFloor;
+    if (floor <= 0) { return; }
+    const row: number = this.rows.findIndex((value: TopicTreeRow): boolean => value.post.postNumber === floor);
+    if (row < 0) { return; }
+    this.currentNumber = floor;
+    this.preserveRequestedFloor = true;
+    try {
+      const rect: RectResult = this.scroller.getItemRect(row + 2);
+      const bottom: number = height - this.bottomInset - 84;
+      const visible: number = Math.min(bottom, rect.y + rect.height) - Math.max(this.readerHeaderHeight, rect.y);
+      if (bottom > this.readerHeaderHeight && (rect.height <= 0 || visible < Math.min(44, rect.height))) {
+        this.scroller.scrollToIndex(floor === 1 ? 0 : row + 2, false, ScrollAlign.START);
+      }
+    } catch { /* The destination can detach before measurement completes. */ }
   }
 
   private viewportReadingAnchorChanged(centerIndex: number): void {
@@ -1804,7 +1833,8 @@ export struct TopicPage {
         radiusVp: 22, lightId: 'reader_header_touch_light' }).width(88).height(44)
         .bindSheet($$this.showTopicOptions, this.topicOptionsSheet, { height: SheetSize.MEDIUM, dragBar: true,
           backgroundColor: $r('app.color.surface'), onDisappear: (): void => { this.showTopicOptions = false; } })
-    }.width('100%').height(this.readerHeaderHeight).padding({ left: 8, right: 8, top: this.topInset })
+    }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH }).height(this.readerHeaderHeight)
+      .padding({ left: 8, right: 8, top: this.topInset })
       .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP])
       .backgroundColor(this.appearance.effectLevel === 0 || this.appearance.highContrast ?
         $r('app.color.surface') : $r('app.color.reading_glass_tint'))
@@ -1916,7 +1946,7 @@ export struct TopicPage {
 
   build() {
     NavDestination() {
-      Stack({ alignContent: Alignment.TopStart }) {
+      Stack({ alignContent: Alignment.Top }) {
       Column() {
         Refresh({ refreshing: $$this.refreshing }) {
           List({ scroller: this.scroller, space: 0 }) {
@@ -1933,14 +1963,14 @@ export struct TopicPage {
               } else if (this.topic === undefined) {
                 Text(this.loading ? '正在打开帖子…' : '帖子').fontSize(18).fontColor($r('app.color.text_secondary')).padding(16)
               } else { Blank().height(1) }
-            }
+            }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH })
 
             ListItem() {
               if (this.previousIds.length > 0) {
                 Button(`加载之前的楼层（${this.previousIds.length}）`, { buttonStyle: ButtonStyleMode.TEXTUAL })
                   .height(44).width('100%').enabled(!this.loading).onClick(() => { this.error = ''; this.loadSlice(true); })
               } else { Blank().height(1) }
-            }
+            }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH })
             LazyForEach(this.source, (row: ObservedTopicTreeRow) => {
               ListItem() {
                 Column({ space: 0 }) {
@@ -2000,7 +2030,8 @@ export struct TopicPage {
                   }
                 }.width('100%').padding({ left: row.depth > 0 ? 48 : 0, right: row.depth > 0 ? 16 : 0 })
                   .backgroundColor($r('app.color.surface'))
-              }.onVisibleAreaChange([0, 0.01], (visible: boolean, ratio: number): void => {
+              }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH })
+              .onVisibleAreaChange([0, 0.01], (visible: boolean, ratio: number): void => {
                 this.postVisibilityChanged(row.post.postNumber, visible && ratio > 0);
               }).onDisAppear((): void => { this.postVisibilityChanged(row.post.postNumber, false); })
             }, (row: TopicTreeRow): string => `${row.post.id}-${row.rootId}-${row.depth}`)
@@ -2014,8 +2045,11 @@ export struct TopicPage {
                     .onClick(() => { this.error = ''; this.loadSlice(false); })
                 } else { Blank().height(1) }
               }.width('100%')
-            }
-          }.width('100%').height('100%')
+            }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH })
+          }.width('100%').height('100%').alignListItem(ListItemAlign.Center)
+            .onSizeChange((prev: SizeOptions, next: SizeOptions): void => {
+              this.readerViewportChanged(prev, next);
+            })
             .contentStartOffset(this.readerHeaderHeight).contentEndOffset(84 + this.bottomInset).cachedCount(3)
             .scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true, effectEdge: EffectEdge.END })
             .onWillScroll((offset: number, state: ScrollState, source: ScrollSource): void => {

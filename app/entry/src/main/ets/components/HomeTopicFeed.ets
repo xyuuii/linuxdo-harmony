@@ -4,7 +4,7 @@ import { Category, TopicFeedFilterOption, topicFeedFilters } from '../models/For
 import { AppearanceSettings } from '../models/AppearanceSettings';
 import { TopicFeed } from './TopicFeed';
 import { readerBackdropFor } from '../services/MaterialPolicy';
-import { defaultTopicFeedIndex } from '../services/ReadingPreferences';
+import { defaultTopicFeedIndex, TOPIC_COLUMN_WIDTH, FEED_SIDE_PADDING } from '../services/ReadingPreferences';
 import { TopicTaxonomySheet } from './TopicTaxonomySheet';
 
 @ObservedV2
@@ -152,7 +152,7 @@ export struct HomeTopicFeed {
   pinnedTopicsSheet() {
     Column({ space: 10 }) {
       Text('本机固定话题').fontSize(21).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
-        .height(48).width('100%')
+        .height(48).width('100%').padding({ right: 52 }).maxLines(1).minFontSize('16vp').maxFontSize(21)
       if (this.pins?.ownerId === this.ownerId && this.pins?.error) {
         Text(this.pins?.error ?? '').fontColor($r('app.color.text_secondary')).fontSize(14)
       }
@@ -169,8 +169,9 @@ export struct HomeTopicFeed {
                       Text(pin.title).fontSize(16).fontColor($r('app.color.text_primary')).maxLines(2)
                         .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
                       Text(`#${pin.floor}`).fontSize(14).fontColor($r('app.color.accent'))
-                    }.width('100%')
-                  }.layoutWeight(1).height(64).padding(0).backgroundColor(Color.Transparent)
+                        .maxLines(1).minFontSize('13vp').maxFontSize(14).constraintSize({ maxWidth: '42%' })
+                    }.width('100%').padding({ top: 8, bottom: 8 })
+                  }.layoutWeight(1).constraintSize({ minHeight: 64 }).padding(0).backgroundColor(Color.Transparent)
                     .accessibilityText(`${pin.title}，续读第 ${pin.floor} 楼`).id(`pin_open_${pin.id}`)
                     .enabled(!this.pins?.busy).onClick((): void => { this.openPin(pin); })
                   Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
@@ -205,13 +206,13 @@ export struct HomeTopicFeed {
               .fontWeight(this.filterIndex === index ? FontWeight.Bold : FontWeight.Normal)
               .fontColor(this.filterIndex === index ? $r('app.color.accent') : $r('app.color.text_primary'))
           }.width('100%').justifyContent(FlexAlign.Center)
-        }.height(36).layoutWeight(1).padding({ left: 4, right: 4 }).borderRadius(18)
+        }.height(44).layoutWeight(1).padding({ left: 4, right: 4 }).borderRadius(22)
           .backgroundColor(this.filterIndex === index ? $r('app.color.surface') : Color.Transparent)
           .systemMaterial(uiMaterial.Material.empty).stateEffect(false)
           .accessibilitySelected(this.filterIndex === index).accessibilityText(filter.label)
           .id(`topic_filter_${filter.value}`).onClick(() => { this.selectFilter(index); })
       }, (filter: TopicFeedFilterOption): string => filter.value)
-    }.width('100%').height(40).padding(2).borderRadius(20)
+    }.width('100%').height(48).padding(2).borderRadius(24)
       .backgroundColor($r('app.color.page_background')).id('topic_filter_bar')
   }
 
@@ -291,7 +292,8 @@ export struct HomeTopicFeed {
       }.height(52).padding({ top: 4, bottom: 4 }).width('100%')
       this.filterButtons()
       this.taxonomyFilters()
-    }.width('100%').padding({ left: 14, right: 14 }).backgroundColor(Color.Transparent)
+    }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH })
+      .padding({ left: FEED_SIDE_PADDING, right: FEED_SIDE_PADDING }).backgroundColor(Color.Transparent)
       .onAreaChange((_old: Area, next: Area): void => { this.measureHeader(Number(next.height)); })
   }
 

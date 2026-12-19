@@ -3,7 +3,7 @@ import { forumApi, ForumApiError, ForumErrorKind, RequestCancellation } from '..
 import { AppearanceSettings } from '../models/AppearanceSettings';
 import { TopicRow, PinnedTopicsBlock, ForumErrorView } from './ForumComponents';
 import { splitTopicFeed, TopicFeedSections } from '../services/TopicFeedPresentation';
-import { firstUnreadPostNumber } from '../services/ReadingPreferences';
+import { firstUnreadPostNumber, TOPIC_COLUMN_WIDTH, FEED_SIDE_PADDING } from '../services/ReadingPreferences';
 
 @ComponentV2
 export struct TopicFeed {
@@ -264,21 +264,22 @@ export struct TopicFeed {
                   this.filterIndex === 2 ? '有未读回复的话题' : this.filterIndex === 3 ? '社区热门' : '最新动态')
                   .fontSize(11).fontColor($r('app.color.text_secondary')).padding({ right: 3 })
               }.width('100%').padding({ top: 3, bottom: 1 })
-            }
+            }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH - 2 * FEED_SIDE_PADDING })
           }
           if (!this.loaded && this.items.length === 0 && !this.error) {
             ForEach([0, 1, 2, 3], (row: number) => {
-              ListItem() { this.loadingRow() }
+              ListItem() { this.loadingRow() }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH - 2 * FEED_SIDE_PADDING })
             }, (row: number): string => `feed_loading_${row}`)
           }
           if (this.sections.pinned.length > 0) {
             ListItem() {
               PinnedTopicsBlock({ items: this.sections.pinned, highContrast: this.appearance.highContrast,
                 onOpen: (id: number): void => { this.openPinned(id); } })
-            }
+            }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH - 2 * FEED_SIDE_PADDING })
           }
           ForEach(this.sections.topics, (item: TopicListItem) => {
             ListItem() { TopicRow({ item: item, highContrast: this.appearance.highContrast, onOpen: (): void => { this.openItem(item); } }) }
+              .width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH - 2 * FEED_SIDE_PADDING })
           }, (item: TopicListItem): string => JSON.stringify(item))
           ListItem() {
             if (this.error.length > 0) {
@@ -299,8 +300,9 @@ export struct TopicFeed {
               Text('已浏览全部话题').fontSize(13).fontColor($r('app.color.text_secondary'))
                 .width('100%').textAlign(TextAlign.Center).padding(24)
             }
-          }
-        }.width('100%').height('100%').padding({ left: 14, right: 14 }).backgroundColor($r('app.color.surface')).id('topic_feed_list')
+          }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH - 2 * FEED_SIDE_PADDING })
+        }.width('100%').height('100%').alignListItem(ListItemAlign.Center)
+        .padding({ left: FEED_SIDE_PADDING, right: FEED_SIDE_PADDING }).backgroundColor($r('app.color.surface')).id('topic_feed_list')
         .contentStartOffset(this.categoryId > 0 || this.immersiveTop ? this.topInset : 0)
         .contentEndOffset((this.categoryId > 0 ? 12 : 92) + this.bottomInset)
         .scrollBar(BarState.Off).onWillScroll((offset: number, state: ScrollState, source: ScrollSource): ScrollResult => {

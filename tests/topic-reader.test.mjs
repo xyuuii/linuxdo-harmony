@@ -1234,3 +1234,80 @@ test('latest replies keeps the reading window if the tail has no readable reply'
     assert.ok(messages.length > 0);
   }
 });
+
+async function resizedReader() {
+  const { page, session, reads } = readerRuntime();
+  const { pins, storage } = localPins();
+  await pins.load(7);
+  await pins.setPinned(7, { id: 100, floor: 7, title: 'Pinned' }, true);
+  const posts = [1, 7, 10, 12, 13, 14].map(n => imagePost(n, 'body'));
+  Object.assign(page, { pins, entered: true, topicOwnerId: 7, topicId: 100, posts,
+    topic: { id: 100, title: 'Pinned', postStream: { posts, stream: posts.map(p => p.id) } },
+    rows: posts.map(post => ({ post, depth: 0 })) });
+  page.nativeIndexChanged(3, 7, 6);
+  page.readScroll(12, ScrollState.Scroll, ScrollSource.DRAG);
+  page.settleReaderScroll();
+  await pins.load(7);
+  assert.equal(page.currentNumber, 13);
+  assert.equal(pins.find(7, 100).floor, 13);
+  page.scroller.getItemRect = () => ({ y: 340, width: 720, height: 190 });
+  const resize = (width = 900, height = 360) => {
+    // Observed order in Previewer: the List announces the new center before onSizeChange.
+    page.nativeIndexChanged(4, 6, 4);
+    page.readerViewportChanged({ width: 360, height: 700 }, { width, height });
+  };
+  return { page, session, pins, storage, reads, resize };
+}
+
+test('resize: a landscape return reopens the settled pin instead of the reflow center', async () => {
+  const { page, storage, reads, resize } = await resizedReader();
+  resize();
+  page.hideFromNavigation();
+  await page.pins.load(7);
+  const reopened = new TopicPins(async () => storage);
+  await reopened.load(7);
+  assert.equal(reopened.find(7, 100).floor, 13);
+  assert.deepEqual(page.scroller.indexCalls, [[6, false, 'start']]);
+  assert.deepEqual(reads, []);
+});
+
+test('resize: a visible floor stays put, then real input releases it', async () => {
+  const { page, resize } = await resizedReader();
+  page.scroller.getItemRect = () => ({ y: 140, height: 210, width: 720 });
+  resize(1080, 700);
+  assert.equal(page.currentNumber, 13);
+  assert.deepEqual(page.scroller.indexCalls, []);
+  page.nativeIndexChanged(3, 7, 5);
+  page.readerViewportChanged({ width: 1080, height: 700 }, { width: 320, height: 700 });
+  assert.equal(page.currentNumber, 13);
+  page.readScroll(0, ScrollState.Scroll, ScrollSource.DRAG);
+  assert.equal(page.currentNumber, 13);
+  page.readScroll(-5, ScrollState.Scroll, ScrollSource.DRAG);
+  assert.equal(page.currentNumber, 12);
+});
+
+test('resize: detached, covered, stale, pending and moving readers never force a new scroll', async () => {
+  for (const change of [
+    page => { page.hidden = true; }, page => { page.showPicture = true; },
+    page => { page.readerCovered = true; }, page => { page.foreground = false; },
+    page => { page.pendingNumber = 23; }, page => { page.scroller.getItemRect = () => { throw Error('detached'); }; },
+    (_, session) => { session.user = { id: 8 }; },
+    page => page.readScroll(8, ScrollState.Scroll, ScrollSource.DRAG)
+  ]) {
+    const { page, session, resize } = await resizedReader();
+    change(page, session);
+    resize();
+    assert.deepEqual(page.scroller.indexCalls, []);
+  }
+});
+
+test('resize: an explicit nested target takes precedence over an earlier manual anchor', async () => {
+  const { page, resize } = await resizedReader();
+  page.pendingNumber = 7;
+  page.locatePending();
+  page.scroller.getItemRect = () => ({ y: 56, height: 300 });
+  resize();
+  assert.equal(page.currentNumber, 7);
+  assert.equal(page.highlightedId, 7);
+  assert.deepEqual(page.scroller.indexCalls, [[3, false, 'start']]);
+});
