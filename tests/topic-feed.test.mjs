@@ -385,3 +385,47 @@ test('opening a feed item honors actual first-unread progress and the reading pr
   feed.openItem(topic);
   assert.deepEqual(opened, [[10, 7], [10, 1]]);
 });
+
+test('unread badges use server counts and never infer an unread quantity from sparse floor numbers', () => {
+  const summarize = fields => presentation.topicRowSummary({ ...item(5),
+    topic: { ...item(5).topic, tags: [], unseen: false, replyCount: 6, ...fields } });
+  assert.equal(summarize({}).finished, false);
+  assert.equal(summarize({ lastReadPostNumber: 8, postsCount: 8 }).finished, false);
+  assert.equal(summarize({ lastReadPostNumber: 8, highestPostNumber: 8 }).finished, true);
+  assert.equal(summarize({ unseen: true }).badge, '新');
+  const sparse = { lastReadPostNumber: 7, highestPostNumber: 30, postsCount: 10 };
+  assert.equal(summarize(sparse).badge, '读至 #7');
+  assert.equal(summarize({ ...sparse, unreadPosts: 2 }).badge, '2 未读');
+  assert.equal(summarize({ ...sparse, unreadPosts: 1002 }).badge, '999+ 未读');
+  assert.match(summarize({ ...sparse, unreadPosts: 1002 }).accessible, /1002 条未读/);
+  assert.equal(summarize({ lastReadPostNumber: 0, highestPostNumber: 0 }).finished, false);
+});
+
+test('visible tags are deduplicated and folded while the spoken label keeps the remaining names and status', () => {
+  const original = { ...item(6, true), category: { name: '开发调优' },
+    topic: { ...item(6, true).topic, tags: ['开发调优', '#ArkTS', 'arkts', '鸿蒙', '  ', '开源', '工具'], replyCount: 5 } };
+  const summary = presentation.topicRowSummary(original);
+  assert.equal(summary.metadata, '开发调优 · ArkTS · 鸿蒙');
+  assert.equal(summary.otherTags, 2);
+  assert.match(summary.accessible, /置顶，Topic 6，新话题/);
+  assert.match(summary.accessible, /开源、工具/);
+  assert.match(summary.accessible, /u6，5 条回复/);
+  assert.equal(original.topic.tags.length, 7);
+});
+
+test('compact pinned entries preserve first-unread routing and ignore a removed entry', () => {
+  const { feed } = runtime();
+  const opened = [];
+  feed.onOpenTopic = (...args) => opened.push(args);
+  const pinned = item(8, true);
+  Object.assign(pinned.topic, { lastReadPostNumber: 14, highestPostNumber: 50 });
+  feed.items = [item(7), pinned];
+  feed.appearance.openAtUnread = true;
+  feed.openPinned(8);
+  feed.appearance.openAtUnread = false;
+  feed.openPinned(8);
+  feed.openPinned(7);
+  feed.items = [];
+  feed.openPinned(8);
+  assert.deepEqual(opened, [[8, 15], [8, 1]]);
+});

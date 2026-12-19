@@ -18,7 +18,7 @@ import { RichPostContent, postContentUrl, parsePostContent, PostBlock } from '..
 import { ForumAvatar } from '../components/ForumComponents';
 import { ForumImageViewer } from '../components/ForumImageViewer';
 import { NativeForumImage } from '../components/NativeForumImage';
-import { relativeTime } from '../services/ForumPresentation';
+import { relativeTime, plainText } from '../services/ForumPresentation';
 import { TopicScrollPolicy, endPullProgress, canShowTopicEnd } from '../services/TopicScrollPolicy';
 import { copyPostLink, sharePostLink } from '../services/PostSharing';
 import { TopicNotificationOptions } from '../components/TopicNotificationOptions';
@@ -39,6 +39,22 @@ export interface TopicTreeRow {
 }
 
 interface TreeNode { post: Post; depth: number; }
+interface AuthorReply { id: number; number: number; text: string; }
+
+function sameAuthor(username: string, author: string): boolean {
+  return !!username && !!author && username.toLowerCase() === author.toLowerCase();
+}
+
+/** Use the loaded post bodies, including replies hidden inside a collapsed branch. */
+function authorReplyIndex(posts: Post[], author: string): AuthorReply[] {
+  return posts.filter((post: Post): boolean => post.postNumber > 1 && sameAuthor(post.username, author))
+    .sort((a: Post, b: Post): number => a.postNumber - b.postNumber)
+    .map((post: Post): AuthorReply => {
+      const body: string = post.cooked.replace(/<aside\b[^>]*>[\s\S]*?<\/aside>/gi, '');
+      const summary: string = plainText(body).slice(0, 100);
+      return { id: post.id, number: post.postNumber, text: summary || (/<img\b/i.test(body) ? '图片' : '查看回复') };
+    });
+}
 
 function parentNumber(post: Post): number {
   if (post.replyToPostNumber > 1) { return post.replyToPostNumber; }
@@ -230,7 +246,7 @@ struct TopicPostCard {
   }
 
   @Computed
-  get isAuthor(): boolean { return this.post.username.length > 0 && this.post.username === this.authorUsername; }
+  get isAuthor(): boolean { return sameAuthor(this.post.username, this.authorUsername); }
 
   @Computed
   get postDisplayName(): string { return this.post.displayName?.trim() || this.post.username; }
@@ -384,13 +400,16 @@ struct TopicPostCard {
               .textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
               .onClick((): void => { if (this.post.username) { this.onOpenUser(this.post.username); } })
             if (this.isAuthor) {
-              Text('楼主').fontSize(10).fontColor($r('app.color.accent')).padding({ left: 4, right: 4, top: 2, bottom: 2 })
+              Text('楼主').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+                .padding({ left: 5, right: 5, top: 2, bottom: 2 }).flexShrink(0)
                 .backgroundColor($r('app.color.selected_background')).borderRadius(4)
             }
           }.width('100%')
-          Text(`@${this.post.username}`).fontSize(this.compact ? 11 : 12).lineHeight(this.compact ? 14 : 16)
-            .fontColor($r('app.color.text_secondary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            .onClick((): void => { if (this.post.username) { this.onOpenUser(this.post.username); } })
+          if (this.post.username && !sameAuthor(this.postDisplayName, this.post.username)) {
+            Text(`@${this.post.username}`).fontSize(this.compact ? 11 : 12).lineHeight(this.compact ? 14 : 16)
+              .fontColor($r('app.color.text_secondary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .onClick((): void => { this.onOpenUser(this.post.username); })
+          }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         Column({ space: 3 }) {
           Text(dateLabel(this.post.createdAt)).fontSize(11).lineHeight(14).fontColor($r('app.color.text_secondary'))
@@ -697,6 +716,22 @@ export struct TopicPage {
 
   @Computed
   get originalAuthor(): string { return this.posts.find((post: Post): boolean => post.postNumber === 1)?.username || ''; }
+
+  @Computed
+  get authorReplies(): AuthorReply[] {
+    if (!this.showJump || !this.originalAuthor || this.topicOwnerId !== (this.session.user?.id || 0)) { return []; }
+    return authorReplyIndex(this.posts, this.originalAuthor);
+  }
+
+  private locateAuthorReply(id: number): void {
+    if (this.hidden || !this.showJump || this.loading || this.writeBusy) { return; }
+    const target: AuthorReply | undefined = this.authorReplies.find((entry: AuthorReply): boolean => entry.id === id);
+    if (target === undefined) { return; }
+    this.showJump = false;
+    this.resetReaderControls();
+    // Never use the remote jump fallback for this local index.
+    this.reveal(target.number);
+  }
 
   @Computed
   get totalFloors(): number {
@@ -1503,28 +1538,63 @@ export struct TopicPage {
 
   @Builder
   jumpSheet() {
-    Column({ space: 18 }) {
-      Text('跳转到楼层').fontSize(23).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
-      TextInput({ text: this.jumpInput, placeholder: '输入楼层号' }).type(InputType.Number).height(52).id('jump_input')
-        .onChange((value: string): void => { this.jumpInput = value; })
-      Button('前往', { type: ButtonType.Capsule }).width('100%').height(48).id('jump_go')
-        .enabled(Number(this.jumpInput) > 0 && Number.isInteger(Number(this.jumpInput)) && !this.loading)
-        .onClick(() => { this.jump(Number(this.jumpInput)); })
-      Row({ space: 12 }) {
-        Button('首楼', { buttonStyle: ButtonStyleMode.TEXTUAL }).layoutWeight(1).onClick(() => { this.jump(1); })
-        Button('最新回复', { buttonStyle: ButtonStyleMode.TEXTUAL }).layoutWeight(1)
-          .onClick(() => { this.showJump = false; this.tail(); })
-      }.width('100%')
-      Button('回到话题顶部', { buttonStyle: ButtonStyleMode.TEXTUAL }).width('100%').height(44).id('topic_back_to_top')
-        .enabled(!this.loading && !this.writeBusy && this.posts.length > 0)
-        .onClick((): void => { this.showJump = false; this.backToTopicTop(); })
-      if (!this.appearance.reduceMotion && !this.appearance.highContrast) {
-        Button('收起阅读工具栏', { buttonStyle: ButtonStyleMode.TEXTUAL }).width('100%').height(44)
-          .id('topic_toolbar_collapse').onClick((): void => { this.toggleReaderTools(); })
-      }
-    }.width('100%').padding(24).alignItems(HorizontalAlign.Start)
+    Scroll() {
+      Column({ space: 14 }) {
+        Row() {
+          Text('楼层导航').fontSize(21).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary')).layoutWeight(1)
+          Text(`${this.visibleFloor} / ${this.totalFloors}`).fontSize(14).fontColor($r('app.color.text_secondary'))
+            .accessibilityText(`当前第 ${this.visibleFloor} 楼，共 ${this.totalFloors} 楼`)
+        }.width('100%')
+        Row({ space: 10 }) {
+          TextInput({ text: this.jumpInput, placeholder: '输入楼层号' }).type(InputType.Number)
+            .height(48).layoutWeight(1).id('jump_input').accessibilityText('目标楼层')
+            .onChange((value: string): void => { this.jumpInput = value; })
+          Button('前往', { type: ButtonType.Capsule }).height(48).id('jump_go')
+            .enabled(/^[1-9][0-9]*$/.test(this.jumpInput) && Number.isSafeInteger(Number(this.jumpInput)) &&
+              !this.loading && !this.writeBusy)
+            .onClick(() => { this.jump(Number(this.jumpInput)); })
+        }.width('100%')
+        Row({ space: 4 }) {
+          Button('首楼', { buttonStyle: ButtonStyleMode.TEXTUAL }).layoutWeight(1).height(44).id('topic_back_to_top')
+            .accessibilityText('回到话题首楼').enabled(!this.loading && !this.writeBusy && this.posts.length > 0)
+            .onClick((): void => { this.showJump = false; this.backToTopicTop(); })
+          Button('最新回复', { buttonStyle: ButtonStyleMode.TEXTUAL }).layoutWeight(1).height(44)
+            .enabled(!this.loading && !this.writeBusy && this.stream.length > 0)
+            .onClick(() => { this.showJump = false; this.tail(); })
+        }.width('100%')
+        if (this.authorReplies.length > 0) {
+          Row({ space: 8 }) {
+            Text('楼主回复').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+            Text(`@${this.originalAuthor}`).fontSize(13).fontColor($r('app.color.text_secondary'))
+              .maxLines(1).layoutWeight(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(`已加载 ${this.authorReplies.length} 条`).fontSize(12).fontColor($r('app.color.text_secondary'))
+          }.width('100%')
+          Column() {
+            ForEach(this.authorReplies, (entry: AuthorReply) => {
+              Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+                Row({ space: 10 }) {
+                  Text(`#${entry.number}`).fontSize(14).fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.accent')).constraintSize({ minWidth: 42 })
+                  Text(entry.text).fontSize(14).fontColor($r('app.color.text_primary')).maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+                  SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(12).fontColor([$r('app.color.text_secondary')])
+                }.width('100%')
+              }.height(50).width('100%').borderRadius(10).padding({ left: 10, right: 10 })
+                .backgroundColor(entry.number === this.visibleFloor ? $r('app.color.selected_background') : Color.Transparent)
+                .accessibilitySelected(entry.number === this.visibleFloor)
+                .accessibilityText(`楼主第 ${entry.number} 楼，${entry.text}`).id(`author_floor_${entry.number}`)
+                .enabled(!this.loading && !this.writeBusy)
+                .onClick((): void => { this.locateAuthorReply(entry.id); })
+            }, (entry: AuthorReply): string => `${entry.id}_${entry.number}_${entry.text}`)
+          }.width('100%')
+        }
+        if (!this.appearance.reduceMotion && !this.appearance.highContrast) {
+          Button('收起阅读工具栏', { buttonStyle: ButtonStyleMode.TEXTUAL }).width('100%').height(44)
+            .id('topic_toolbar_collapse').onClick((): void => { this.toggleReaderTools(); })
+        }
+      }.width('100%').padding(22).alignItems(HorizontalAlign.Start)
+    }.width('100%').height('100%').align(Alignment.Top)
   }
-
 
   @Builder
   historySheet() {

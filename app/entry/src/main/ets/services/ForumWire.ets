@@ -14,7 +14,7 @@ export interface TopicWire {
   like_count?: number; category_id?: number; created_at?: string; last_posted_at?: string; bumped_at?: string;
   pinned?: boolean; closed?: boolean; unseen?: boolean; excerpt?: string; image_url?: string;
   tags?: Array<string | TagWire>; last_poster_username?: string; posters?: PosterWire[];
-  last_read_post_number?: number; highest_post_number?: number;
+  unread_posts?: number; unread?: number; last_read_post_number?: number; highest_post_number?: number;
 }
 export interface TopicListWire { topics?: TopicWire[]; more_topics_url?: string; }
 export interface TopicListResponseWire { topic_list?: TopicListWire; users?: UserWire[]; }
@@ -157,6 +157,7 @@ export function topicFromWire(value: TopicWire): Topic {
   const posters: Poster[] = list(value.posters).map((poster: PosterWire): Poster => {
     return { userId: numberValue(poster.user_id), description: text(poster.description) };
   });
+  const unread: number | undefined = value.unread_posts ?? value.unread;
   return { id: requireId(value.id), title: plainText(value.title), slug: text(value.slug),
     postsCount: numberValue(value.posts_count),
     replyCount: Math.max(0, numberValue(value.posts_count, numberValue(value.reply_count) + 1) - 1),
@@ -165,6 +166,7 @@ export function topicFromWire(value: TopicWire): Topic {
     lastPostedAt: text(value.last_posted_at), bumpedAt: text(value.bumped_at), pinned: bool(value.pinned),
     closed: bool(value.closed), unseen: bool(value.unseen), excerpt: plainText(text(value.excerpt)),
     imageUrl: text(value.image_url), tags: tags, lastPosterUsername: text(value.last_poster_username), posters: posters,
+    unreadPosts: unread !== undefined && Number.isSafeInteger(unread) && unread >= 0 ? unread : undefined,
     lastReadPostNumber: typeof value.last_read_post_number === 'number' ? value.last_read_post_number : undefined,
     highestPostNumber: typeof value.highest_post_number === 'number' ? value.highest_post_number : undefined };
 }

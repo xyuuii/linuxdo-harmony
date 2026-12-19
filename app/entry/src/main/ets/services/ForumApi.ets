@@ -87,6 +87,15 @@ type ResponseHeaderValue = string | string[];
 interface RequestSpec { path: string; method: http.RequestMethod; body?: string; csrf?: string; requiresForeground?: boolean;
   hasStoredCookies?: boolean;
   multipart?: http.MultiFormData[]; cancellation?: RequestCancellation; }
+interface RequestSlot {
+  grant: () => void;
+  startupSession: boolean;
+}
+interface CategoryRead {
+  token: RequestCancellation;
+  operation: Promise<Category[]>;
+  consumers: number;
+}
 interface PasswordLoginBody { login: string; password: string; second_factor_method: number; second_factor_token?: string; }
 interface EmailLoginBody { login: string; }
 interface TwoFactorBody { second_factor_token?: string; second_factor_method: number; }
@@ -148,11 +157,14 @@ export class ForumApi {
   private directoryTagsCache: DirectoryTag[] | undefined = undefined;
   private directoryTagsLoadedAt: number = 0;
   private categoryCache: Category[] | undefined = undefined;
-  private categoryInFlight: Promise<Category[]> | undefined = undefined;
+  private categoryInFlight: CategoryRead | undefined = undefined;
+  private categoryVersion: number = 0;
   private emojiCache: Map<string, string> | undefined = undefined;
   private emojiInFlight: Promise<Map<string, string>> | undefined = undefined;
   private activeRequests: Set<() => void> = new Set<() => void>();
   private nextRequestAt: number = 0;
+  private readonly requestQueue: RequestSlot[] = [];
+  private slotTimer: number = -1;
   private browserTransport: BrowserRequestTransport | undefined = undefined;
   private browserMediaTransport: BrowserMediaTransport | undefined = undefined;
   private browserCookTransport: BrowserCookTransport | undefined = undefined;
@@ -297,6 +309,9 @@ export class ForumApi {
       }
     });
     this.recoveryTask = task;
+    // Do not spend slots while waiting for the browser. Wake the queue once
+    // recovery has settled, so blocked requests cannot all dispatch at once.
+    task.then((): void => { this.pumpRequestQueue(); });
     return this.waitForRecovery(task, cancellation);
   }
   resetSessionContext(): void {
@@ -318,22 +333,62 @@ export class ForumApi {
     if (generation !== this.sessionGeneration) { throw cancelledError(); }
   }
 
-  private async waitForSlot(cancellation?: RequestCancellation): Promise<void> {
-    if (cancellation?.isCancelled) { throw cancelledError(); }
-    const scheduled: number = Math.max(Date.now(), this.nextRequestAt);
-    this.nextRequestAt = scheduled + 1000;
-    const delay: number = scheduled - Date.now();
-    if (delay <= 0) { return; }
-    let timer: number = 0;
-    let handler: () => void = (): void => {};
-    try {
-      await new Promise<void>((resolve: () => void, reject: (reason: ForumApiError) => void): void => {
-        handler = (): void => { clearTimeout(timer); reject(cancelledError()); };
-        this.activeRequests.add(handler);
-        timer = setTimeout((): void => resolve(), delay);
-        cancellation?.onCancel(handler);
-      });
-    } finally { this.activeRequests.delete(handler); cancellation?.offCancel(handler); clearTimeout(timer); }
+  // Only actual grants consume the one-second interval. A cancelled filter or
+  // prefetch releases its queue position immediately, including for later arrivals.
+  private pumpRequestQueue(): void {
+    if (this.slotTimer !== -1 || this.requestQueue.length === 0 || this.recoveryTask !== undefined) { return; }
+    const delay: number = this.nextRequestAt - Date.now();
+    if (delay > 0) {
+      this.slotTimer = setTimeout((): void => {
+        this.slotTimer = -1;
+        this.pumpRequestQueue();
+      }, delay);
+      return;
+    }
+    const slot: RequestSlot | undefined = this.requestQueue.shift();
+    if (slot !== undefined) {
+      this.nextRequestAt = Date.now() + 1000;
+      slot.grant();
+      this.pumpRequestQueue();
+    }
+  }
+
+  private waitForSlot(cancellation: RequestCancellation, path: string = ''): Promise<void> {
+    if (cancellation.isCancelled) { return Promise.reject(cancelledError()); }
+    return new Promise<void>((resolve: () => void, reject: (reason: ForumApiError) => void): void => {
+      const startup: boolean = this.sessionGeneration === 0 && this.nextRequestAt === 0;
+      const slot: RequestSlot = {
+        startupSession: startup && path === '/session/current.json',
+        grant: (): void => { cancellation.offCancel(cancel); resolve(); }
+      };
+      const cancel: () => void = (): void => {
+        const index: number = this.requestQueue.indexOf(slot);
+        if (index < 0) { return; }
+        this.requestQueue.splice(index, 1);
+        if (this.requestQueue.length === 0 && this.slotTimer !== -1) {
+          clearTimeout(this.slotTimer);
+          this.slotTimer = -1;
+        }
+        reject(cancelledError());
+      };
+      // The window and its home tab mount in either order. Yield one event turn
+      // only at cold start; the session check is still next, before any warmups.
+      if (startup && this.requestQueue.length === 1 && this.requestQueue[0].startupSession &&
+        /^\/(latest|new|unread|hot|top)\.json\?page=0(?:&|$)/.test(path)) {
+        this.requestQueue.unshift(slot);
+      } else {
+        this.requestQueue.push(slot);
+      }
+      cancellation.onCancel(cancel);
+      if (slot.startupSession && this.requestQueue.length === 1) {
+        this.slotTimer = setTimeout((): void => {
+          this.slotTimer = -1;
+          this.pumpRequestQueue();
+        }, 0);
+      } else {
+        this.pumpRequestQueue();
+      }
+    });
   }
 
   private async nativeRequest(spec: RequestSpec): Promise<BrowserResponse> {
@@ -476,7 +531,7 @@ export class ForumApi {
     spec.cancellation = cancellation;
     this.activeRequests.add(cancel);
     try {
-      await this.waitForSlot(cancellation);
+      await this.waitForSlot(cancellation, spec.path);
       if (this.recoveryTask !== undefined) { await this.waitForRecovery(this.recoveryTask, cancellation); }
       this.ensureSessionGeneration(generation);
       if (cancellation.isCancelled) { throw cancelledError(); }
@@ -576,22 +631,48 @@ export class ForumApi {
     } finally { this.readTimingRequests.delete(cancellation); }
   }
   async fetchCategories(force: boolean = false, cancellation?: RequestCancellation): Promise<Category[]> {
+    if (cancellation?.isCancelled) { throw cancelledError(); }
     if (!force && this.categoryCache) { return this.categoryCache; }
-    if (!force && this.categoryInFlight && !cancellation) { return this.categoryInFlight; }
-    const operation: Promise<Category[]> = this.loadCategories(cancellation);
-    if (!cancellation) { this.categoryInFlight = operation; }
-    try { return await operation; }
-    finally { if (this.categoryInFlight === operation) { this.categoryInFlight = undefined; } }
+    const generation: number = this.sessionGeneration;
+    if (force || !this.categoryInFlight || this.categoryInFlight.token.isCancelled) {
+      const token: RequestCancellation = new RequestCancellation();
+      this.categoryInFlight = { token: token, consumers: 0, operation: this.loadCategories(token, ++this.categoryVersion) };
+    }
+    const read: CategoryRead = this.categoryInFlight;
+    read.consumers++;
+    let cancel: () => void = (): void => {};
+    try {
+      // Feed, taxonomy sheet and search can all ask for the same catalog.
+      // Cancelling one caller must never abort another caller's request.
+      const result: Category[] = cancellation === undefined ? await read.operation :
+        await new Promise<Category[]>((resolve: (value: Category[]) => void, reject: (reason: ForumApiError) => void): void => {
+          cancel = (): void => { reject(cancelledError()); };
+          cancellation.onCancel(cancel);
+          read.operation.then(resolve).catch((error: ForumApiError): void => reject(error));
+        });
+      this.ensureSessionGeneration(generation);
+      if (cancellation?.isCancelled) { throw cancelledError(); }
+      return result;
+    } finally {
+      cancellation?.offCancel(cancel);
+      read.consumers--;
+      if (read.consumers === 0) {
+        if (this.categoryInFlight === read) { this.categoryInFlight = undefined; }
+        if (cancellation?.isCancelled) { read.token.cancel(); }
+      }
+    }
   }
-  private async loadCategories(cancellation?: RequestCancellation): Promise<Category[]> {
+  private async loadCategories(cancellation: RequestCancellation, version: number): Promise<Category[]> {
     const generation: number = this.sessionGeneration;
     const response: CategoryResponseWire = this.parse<CategoryResponseWire>(await this.get('/categories.json?include_subcategories=true', cancellation));
     this.ensureSessionGeneration(generation);
+    if (cancellation.isCancelled) { throw cancelledError(); }
     if (!response.category_list || !Array.isArray(response.category_list.categories)) {
       throw new ForumApiError(ForumErrorKind.InvalidResponse, 0, '社区未返回分类列表');
     }
     const categories: Category[] = response.category_list.categories.map((category): Category => categoryFromWire(category));
-    this.categoryCache = categories;
+    // A previous, slower read must never overwrite a later explicit refresh.
+    if (version === this.categoryVersion) { this.categoryCache = categories; }
     return categories;
   }
   cachedCategories(): Category[] { return this.categoryCache ?? []; }

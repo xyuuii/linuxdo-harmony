@@ -439,7 +439,7 @@ export struct SearchPage {
         } else {
         ForEach(this.items, (item: TopicListItem) => {
           ListItem() {
-            TopicRow({ item: item, excerpt: this.excerpts.get(item.topic.id) || '',
+            TopicRow({ item: item, highContrast: this.appearance.highContrast, excerpt: this.excerpts.get(item.topic.id) || '',
               onOpen: (id: number): void => { this.onOpenTopic(id, this.postNumbers.get(id) ?? 1); } })
           }
         }, (item: TopicListItem): string => String(item.topic.id))

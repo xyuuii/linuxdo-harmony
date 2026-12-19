@@ -44,6 +44,7 @@ const topicSource = source('pages/TopicPage');
 const richSource = source('components/RichPostContent');
 const rich = load(extract(richSource, 'export interface PostInline', '@ComponentV2'));
 const scroll = load(source('services/TopicScrollPolicy'));
+const { plainText } = load(source('services/ForumPresentation'));
 const { flattenCategories } = load(source('models/ForumModels'));
 const ScrollSource = { NONE: 0, DRAG: 1, FLING: 2, OTHER_USER_INPUT: 3, SCROLLER: 4, SCROLLER_ANIMATION: 5 };
 const ScrollState = { Idle: 0, Scroll: 1, Fling: 2 };
@@ -83,7 +84,7 @@ function readerRuntime() {
     forumSession: session,
     loadAppearanceSettings: () => ({}),
     parsePostContent: rich.parsePostContent,
-    flattenCategories,
+    plainText, flattenCategories,
     postContentUrl: rich.postContentUrl,
     ...scroll,
     ScrollSource,
@@ -859,4 +860,58 @@ test('only deliberate scrolling releases a missing target and resumes at the vis
   assert.equal(page.pendingNumber, 0);
   assert.equal(page.currentNumber, 21);
   assert.equal(pins.entries[0].floor, 21);
+});
+
+test('author index opens a loaded reply inside a collapsed branch without a remote read', () => {
+  const { page, reads, layout } = readerRuntime();
+  const post = (number, username, cooked, parent = 0) => ({
+    ...imagePost(number, cooked), username, replyToPostNumber: parent
+  });
+  const posts = [
+    post(1, 'Author', '<p>首楼</p>'),
+    post(2, 'other', '他人'),
+    post(9, 'AUTHOR', '<p><img src="local"/></p>'),
+    post(5, 'author', '<aside class="quote"><p>引用文字</p></aside><p>楼主 &amp; 回复</p>', 2),
+    post(12, 'others', '<p>不能凭昵称匹配</p>')
+  ];
+  posts[4].displayName = 'Author';
+  Object.assign(page, { topicOwnerId: 7, topicId: 100, entered: true, posts,
+    topic: { id: 100, postStream: { stream: [1, 2, 5, 9, 12] } }, collapsed: [2] });
+  page.rebuild();
+  assert.ok(!page.rows.some(row => row.post.id === 5));
+  assert.deepEqual(page.authorReplies, []);
+  page.openFloorNavigation();
+  assert.deepEqual(page.authorReplies, [
+    { id: 5, number: 5, text: '楼主 & 回复' }, { id: 9, number: 9, text: '图片' }
+  ]);
+  assert.deepEqual(posts.map(post => post.id), [1, 2, 9, 5, 12]);
+  page.locateAuthorReply(5);
+  layout();
+  assert.equal(page.showJump, false);
+  assert.equal(page.currentNumber, 5);
+  assert.equal(page.highlightedId, 5);
+  assert.equal(page.collapsed.includes(2), false);
+  assert.ok(page.rows.some(row => row.post.id === 5));
+  assert.deepEqual(reads, []);
+});
+
+test('author index fails closed when there is no primary author or a stale, busy or cross-account tap', () => {
+  const { page, reads, session } = readerRuntime();
+  const reply = { ...imagePost(4, '实际回复'), username: 'owner' };
+  const main = { ...imagePost(1, '首楼'), username: 'owner' };
+  Object.assign(page, { topicOwnerId: 7, topicId: 100, showJump: true, posts: [reply] });
+  assert.deepEqual(page.authorReplies, []);
+  page.posts = [main, reply];
+  page.loading = true;
+  page.locateAuthorReply(4);
+  page.loading = false;
+  session.user = { id: 9 };
+  assert.deepEqual(page.authorReplies, []);
+  page.locateAuthorReply(4);
+  session.user = { id: 7 };
+  page.posts = [main];
+  page.locateAuthorReply(4);
+  assert.equal(page.showJump, true);
+  assert.equal(page.pendingNumber, 0);
+  assert.deepEqual(reads, []);
 });

@@ -54,6 +54,11 @@ export struct TopicFeed {
       item.topic.highestPostNumber ?? item.topic.postsCount, this.appearance.openAtUnread));
   }
 
+  private openPinned(id: number): void {
+    const item: TopicListItem | undefined = this.sections.pinned.find((row: TopicListItem): boolean => row.topic.id === id);
+    if (item !== undefined) { this.openItem(item); }
+  }
+
   @Monitor('browseCategoryId', 'tagName', 'sortOrder', 'topPeriod')
   browseChanged(): void {
     this.onReload();
@@ -267,12 +272,13 @@ export struct TopicFeed {
             }, (row: number): string => `feed_loading_${row}`)
           }
           if (this.sections.pinned.length > 0) {
-            ForEach(this.sections.pinned, (item: TopicListItem) => {
-              ListItem() { TopicRow({ item: item, onOpen: (): void => { this.openItem(item); } }) }
-            }, (item: TopicListItem): string => JSON.stringify(item))
+            ListItem() {
+              PinnedTopicsBlock({ items: this.sections.pinned, highContrast: this.appearance.highContrast,
+                onOpen: (id: number): void => { this.openPinned(id); } })
+            }
           }
           ForEach(this.sections.topics, (item: TopicListItem) => {
-            ListItem() { TopicRow({ item: item, onOpen: (): void => { this.openItem(item); } }) }
+            ListItem() { TopicRow({ item: item, highContrast: this.appearance.highContrast, onOpen: (): void => { this.openItem(item); } }) }
           }, (item: TopicListItem): string => JSON.stringify(item))
           ListItem() {
             if (this.error.length > 0) {

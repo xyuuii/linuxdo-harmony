@@ -1528,3 +1528,15 @@ test('reading timing failed or unknown writes are not recovered or replayed', as
     assert.equal(recoveries, 0); assert.equal(api.readTimingRequests.size, 0);
   }
 });
+
+test('unread count accepts only nonnegative safe server numbers and preserves an explicit zero', () => {
+  const { wire } = runtime();
+  const topic = extra => wire.topicFromWire({ id: 8, title: '进度', ...extra });
+  assert.equal(topic({ unread_posts: 3 }).unreadPosts, 3);
+  assert.equal(topic({ unread: 2 }).unreadPosts, 2);
+  assert.equal(topic({ unread_posts: 0, unread: 9 }).unreadPosts, 0);
+  for (const invalid of [-1, 1.5, '2', NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(topic({ unread_posts: invalid }).unreadPosts, undefined);
+  }
+  assert.equal(topic({ posts_count: 21, highest_post_number: 33, last_read_post_number: 14 }).unreadPosts, undefined);
+});
