@@ -1428,3 +1428,35 @@ test('media: a retained row needs no scroll, and a displaced row uses its curren
     assert.deepEqual(page.scroller.indexCalls, displaced ? [[3, false, 'start']] : []);
   }
 });
+
+test('inbox: a failed first request retains the requested notification floor for explicit retry', async () => {
+  const {page,productionReload,api,ForumApiError,layout}=readerRuntime();
+  Object.assign(page,{topicId:42,entered:true,postNumber:7});
+  api.fetchTopic=async()=>{throw new ForumApiError('network','offline');};
+  await productionReload(7); layout();
+  const action=topicSource.match(/\.onClick\(\(\) => \{ (this\.reload\(this\.pendingNumber \|\| (?:this\.failedInitialFloor \|\| )?this\.currentNumber\);) \}\)/);
+  assert.ok(action);
+  const retry=new Function(action[1]).bind(page);
+  let retried; page.reload=n=>{retried=n;}; retry();
+  assert.equal(retried,7);
+});
+
+test('inbox: only the visible requested post in the foreground topic confirms delivery', () => {
+  for (const block of ['covered','account','background','entry','pending','missing','other-topic','loading','hidden','other-post','none']) {
+    const {page,session}=readerRuntime();
+    const seen=[];
+    Object.assign(page,{entered:true,topic:{id:42},topicId:42,topicOwnerId:7,postNumber:7,currentNumber:7,
+      onNoticeViewed:(...values)=>seen.push(values)});
+    if (block==='covered') page.readerCovered=true;
+    if (block==='account') session.user={id:8};
+    if (block==='background') page.foreground=false;
+    if (block==='entry') page.entered=false;
+    if (block==='pending') page.pendingNumber=7;
+    if (block==='other-topic') page.topic.id=99;
+    if (block==='loading') page.loading=true;
+    if (block==='hidden') page.hidden=true;
+    if (block==='other-post') page.currentNumber=8;
+    page.postVisibilityChanged(block==='missing'?8:7,true);
+    assert.deepEqual(seen,block==='none'?[[42,7]]:[],block);
+  }
+});

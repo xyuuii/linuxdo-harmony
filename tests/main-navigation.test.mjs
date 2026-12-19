@@ -264,3 +264,20 @@ test('a repeated home row callback cannot push twice before the pager receives i
   page.click(11, 7);
   assert.equal(stack.length, 2);
 });
+
+test('inbox: a repeated message row callback cannot stack two readers', () => {
+  const inbox=indexSource.slice(indexSource.indexOf('NotificationsPage({ embedded:'));
+  const click=inbox.match(/onOpenTopic: [^\n]+?=> \{([\s\S]*?)\},\s*onLogin:/);
+  assert.ok(click);
+  const routes=indexSource.slice(indexSource.indexOf('  private pushRoute('), indexSource.indexOf('  private compose('));
+  const { InboxClicks }=load('export class InboxClicks {\n'+routes+
+    '\nclick(id: number, number: number, viewed: Function): void {'+click[1]+'}\n}',{ForumRoute:class {}});
+  const page=new InboxClicks();
+  const stack=[];
+  Object.assign(page,{mainPageVisible:true,currentIndex:3,paths:{pushPath:value=>stack.push(value),size:()=>stack.length},resetNavigation(){}});
+  const viewed=()=>{};
+  page.click(42,7,viewed); page.click(42,7,viewed);
+  assert.equal(stack.length,1);
+  assert.equal(stack[0].param.postNumber,7);
+  assert.equal(stack[0].param.onNoticeViewed,viewed);
+});

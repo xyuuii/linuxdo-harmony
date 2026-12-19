@@ -17,7 +17,8 @@ export struct NotificationsPage {
   @Param listScroller: Scroller = new Scroller();
   @Param session: ForumSession = forumSession;
   @Param appearance: AppearanceSettings = loadAppearanceSettings();
-  @Event onOpenTopic: (id: number, postNumber: number) => void = (): void => {};
+  @Event onOpenTopic: (id: number, postNumber: number,
+    viewed: (topicId: number, floor: number) => void) => void = (): void => {};
   @Event onLogin: () => void = (): void => {};
   @Event onReadScroll: (offset: number, state: ScrollState, source: ScrollSource) => void = (): void => {};
   @Local items: ForumNotification[] = [];
@@ -33,6 +34,10 @@ export struct NotificationsPage {
   private visible: boolean = false;
   private reloadOnShow: boolean = true;
   private lastLoadReset: boolean = true;
+  private rowsOwner: number = 0;
+  private rowsRevision: number = -1;
+  private marking: Set<number> = new Set<number>();
+  private receiptsDuringLoad: Set<number> = new Set<number>();
 
   private cancelLoad(): void {
     this.request?.cancel(); this.request = undefined;
@@ -46,7 +51,8 @@ export struct NotificationsPage {
   }
 
   private hidden(): void {
-    this.reloadOnShow = this.reloadOnShow || this.busy || this.needsLogin;
+    // A cancelled continuation still has its original cursor and completed rows.
+    this.reloadOnShow = this.needsLogin || (this.lastLoadReset && (this.reloadOnShow || this.busy));
     this.visible = false;
     this.cancelLoad();
   }
@@ -70,6 +76,9 @@ export struct NotificationsPage {
   @Monitor('session.revision')
   accountChanged(): void {
     this.cancelLoad();
+    this.rowsOwner = 0; this.rowsRevision = -1; this.lastLoadReset = true;
+    this.marking = new Set<number>();
+    this.receiptsDuringLoad.clear();
     this.items = []; this.notificationOffset = 0; this.hasMore = false;
     this.error = ''; this.needsLogin = this.session.user === undefined;
     this.reloadOnShow = true;
@@ -80,6 +89,7 @@ export struct NotificationsPage {
     if (index === this.filterIndex || index < 0 || index >= notificationFilters.length) { return; }
     this.cancelLoad();
     this.filterIndex = index;
+    this.lastLoadReset = true;
     // Never show the preceding category under the newly selected tab, even on failure.
     this.items = []; this.notificationOffset = 0; this.hasMore = false;
     this.listScroller.scrollEdge(Edge.Top);
@@ -94,7 +104,8 @@ export struct NotificationsPage {
       this.error = '登录后查看回复、提及和私信。'; this.needsLogin = true;
       this.reloadOnShow = true; return;
     }
-    if (this.busy && !reset) { return; }
+    if (this.busy && (!reset || this.lastLoadReset)) { return; }
+    this.receiptsDuringLoad.clear();
     this.lastLoadReset = reset;
     this.request?.cancel();
     const request: RequestCancellation = new RequestCancellation();
@@ -107,7 +118,11 @@ export struct NotificationsPage {
       const result: NotificationPage = await forumApi.fetchNotifications(reset ? 0 : this.notificationOffset, filter, request);
       if (!this.visible || !this.active || this.request !== request || request.isCancelled || this.session.user?.id !== userId ||
         this.session.revision !== revision || notificationFilters[this.filterIndex].value !== filter) { return; }
-      const merged: ForumNotification[] = reset ? result.notifications : this.items.concat(result.notifications);
+      this.rowsOwner = userId;
+      this.rowsRevision = revision;
+      const incoming: ForumNotification[] = result.notifications.map((value: ForumNotification): ForumNotification =>
+        this.receiptsDuringLoad.has(value.id) ? this.asRead(value) : value);
+      const merged: ForumNotification[] = reset ? incoming : this.items.concat(incoming);
       const seen: Set<number> = new Set<number>();
       this.items = merged.filter((item: ForumNotification): boolean => {
         if (seen.has(item.id)) { return false; } seen.add(item.id); return true;
@@ -124,25 +139,67 @@ export struct NotificationsPage {
     } finally { if (this.request === request) { this.busy = false; this.refreshing = false; } }
   }
 
-  private open(item: ForumNotification): void {
-    const userId: number | undefined = this.session.user?.id;
-    const revision: number = this.session.revision;
-    if (!item.read) {
-      void forumApi.markNotificationRead(item.id).then(() => {
-        if (this.session.user?.id !== userId || this.session.revision !== revision) { return; }
-        this.items = this.items.map((value: ForumNotification): ForumNotification => {
-          return value.id === item.id ? { id: value.id, type: value.type, read: true, title: value.title, label: value.label,
-            actor: value.actor, avatarUrl: value.avatarUrl, createdAt: value.createdAt, topicId: value.topicId,
-            postNumber: value.postNumber } : value;
-        });
-        void this.session.refreshUnread();
-      }).catch(() => {
-        if (this.visible && this.session.user?.id === userId && this.session.revision === revision) {
-          this.getUIContext().getPromptAction().showToast({ message: '已读状态暂时未同步' });
-        }
-      });
+  private spokenLabel(item: ForumNotification): string {
+    const title: string = item.title && item.title !== item.label ? '，' + item.title : '';
+    return (item.read ? '已读' : '未读') + '，' + (item.actor || '社区通知') + '，' + item.label + title;
+  }
+
+  private canOpen(item: ForumNotification): boolean {
+    return Number.isSafeInteger(item.topicId) && item.topicId > 0 &&
+      Number.isSafeInteger(item.postNumber) && item.postNumber >= 0;
+  }
+
+  private rowAction(item: ForumNotification, explicit: boolean = false): () => void {
+    const owner: number = this.rowsOwner;
+    const revision: number = this.rowsRevision;
+    return (): void => {
+      if (this.rowsOwner === owner && this.rowsRevision === revision) { this.open(item, explicit); }
+    };
+  }
+
+  private open(item: ForumNotification, explicit: boolean = false): void {
+    const owner: number = this.rowsOwner;
+    const revision: number = this.rowsRevision;
+    if (!this.visible || !this.active || !owner || this.session.user?.id !== owner || this.session.revision !== revision) { return; }
+    const current: ForumNotification | undefined = this.items.find((row: ForumNotification): boolean =>
+      row.id === item.id && row.topicId === item.topicId && row.postNumber === item.postNumber);
+    if (!current) { return; }
+    if (!this.canOpen(current)) {
+      if (explicit && !current.read) { this.markRead(current.id, owner, revision); }
+      return;
     }
-    if (item.topicId > 0) { this.onOpenTopic(item.topicId, Math.max(1, item.postNumber)); }
+    const target: number = Math.max(1, current.postNumber);
+    let handled: boolean = current.read;
+    this.onOpenTopic(current.topicId, target, (topicId: number, floor: number): void => {
+      if (handled || topicId !== current.topicId || floor !== target) { return; }
+      handled = true;
+      this.markRead(current.id, owner, revision);
+    });
+  }
+
+  private asRead(value: ForumNotification): ForumNotification {
+    return { id: value.id, type: value.type, read: true, title: value.title, label: value.label,
+      actor: value.actor, avatarUrl: value.avatarUrl, createdAt: value.createdAt, topicId: value.topicId,
+      postNumber: value.postNumber };
+  }
+
+  private async markRead(id: number, owner: number, revision: number): Promise<void> {
+    const pending: Set<number> = this.marking;
+    if (this.session.user?.id !== owner || this.session.revision !== revision || pending.has(id) ||
+      this.items.some((value: ForumNotification): boolean => value.id === id && value.read)) { return; }
+    pending.add(id);
+    try {
+      await forumApi.markNotificationRead(id);
+      if (this.session.user?.id !== owner || this.session.revision !== revision) { return; }
+      if (this.busy) { this.receiptsDuringLoad.add(id); }
+      this.items = this.items.map((value: ForumNotification): ForumNotification => value.id === id ? this.asRead(value) : value);
+      void this.session.refreshUnread(true);
+    } catch {
+      if (this.visible && this.active && this.session.user?.id === owner && this.session.revision === revision) {
+        try { this.getUIContext().getPromptAction().showToast({ message: '已读状态暂时未同步' }); }
+        catch { /* The prompt host may detach while a read receipt fails. */ }
+      }
+    } finally { pending.delete(id); }
   }
 
   private emptyMessage(): string {
@@ -204,12 +261,18 @@ export struct NotificationsPage {
                   Text(item.title || item.label).fontSize(15).fontWeight(item.read ? FontWeight.Normal : FontWeight.Medium)
                     .fontColor($r('app.color.text_primary')).lineHeight(21).maxLines(2)
                     .textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-                  Text(item.label).fontSize(11).fontColor($r('app.color.accent'))
+                  if (item.title && item.title !== item.label) {
+                    Text(item.label).fontSize(11).fontColor($r('app.color.accent'))
+                  }
+                  if (!item.read && !this.canOpen(item)) {
+                    Button('标为已读', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(44)
+                      .fontSize(14).fontColor($r('app.color.accent')).onClick(this.rowAction(item, true))
+                  }
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               }.width('100%').padding({ left: 12, right: 12, top: 13, bottom: 13 })
                 .backgroundColor($r('app.color.surface')).alignItems(VerticalAlign.Top)
-                .onClick(() => { this.open(item); }).id(`notification_${item.id}`)
-                .accessibilityText(`${item.read ? '已读' : '未读'}，${item.actor}，${item.label}，${item.title}`)
+                .onClick(this.rowAction(item)).id(`notification_${item.id}`)
+                .accessibilityText(this.spokenLabel(item))
             }
           // Plain wire objects are replaced on refresh; include their snapshot so
           // ForEach cannot retain a stale row or its old topic/post click target.

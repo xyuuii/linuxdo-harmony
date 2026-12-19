@@ -12,6 +12,7 @@ export class ForumSession {
   @Trace lastError: string = '';
   private pollingTimer: number = -1;
   private unreadBusy: boolean = false;
+  private unreadPending: boolean = false;
   private failures: number = 0;
   private nextPollAt: number = 0;
   private request: RequestCancellation | undefined = undefined;
@@ -21,6 +22,7 @@ export class ForumSession {
     this.unreadRequest?.cancel();
     this.unreadRequest = undefined;
     this.unreadBusy = false;
+    this.unreadPending = false;
     this.unread = 0;
     this.failures = 0;
     this.nextPollAt = 0;
@@ -54,8 +56,13 @@ export class ForumSession {
     }
   }
 
-  async refreshUnread(): Promise<void> {
-    if (this.user === undefined || this.unreadBusy || Date.now() < this.nextPollAt) { return; }
+  async refreshUnread(afterRead: boolean = false): Promise<void> {
+    if (this.user === undefined || Date.now() < this.nextPollAt) { return; }
+    if (this.unreadBusy) {
+      // Only a confirmed read invalidates an already running summary. Polls still coalesce.
+      if (afterRead) { this.unreadPending = true; }
+      return;
+    }
     this.unreadBusy = true;
     const ownerId: number = this.user.id;
     const revision: number = this.revision;
@@ -64,13 +71,23 @@ export class ForumSession {
     try {
       const result = await forumApi.fetchUnreadSummary(request);
       if (this.unreadRequest !== request || this.user?.id !== ownerId || this.revision !== revision) { return; }
-      this.unread = result.count;
+      if (!this.unreadPending) { this.unread = result.count; }
       this.failures = 0;
     } catch {
       if (this.unreadRequest !== request || this.user?.id !== ownerId || this.revision !== revision) { return; }
       this.failures++;
       this.nextPollAt = Date.now() + Math.min(300000, 10000 * Math.pow(2, this.failures));
-    } finally { if (this.unreadRequest === request) { this.unreadBusy = false; } }
+    } finally {
+      if (this.unreadRequest === request) {
+        this.unreadBusy = false;
+        this.unreadRequest = undefined;
+        const pending: boolean = this.unreadPending;
+        this.unreadPending = false;
+        if (pending && this.foreground && this.user?.id === ownerId && this.revision === revision) {
+          void this.refreshUnread();
+        }
+      }
+    }
   }
 
   startPolling(): void {
@@ -92,7 +109,7 @@ export class ForumSession {
     this.revision++;
   }
 
-  dispose(): void { this.stopPolling(); this.request?.cancel(); this.unreadRequest?.cancel(); }
+  dispose(): void { this.unreadPending = false; this.stopPolling(); this.request?.cancel(); this.unreadRequest?.cancel(); }
 }
 
 export const forumSession: ForumSession = new ForumSession();

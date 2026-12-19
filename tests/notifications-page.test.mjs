@@ -291,17 +291,22 @@ test('a failed pull refresh retries from zero and replaces old rows despite an e
 });
 
 test('mark-read receipts update the row and badge only for the account that opened it', async () => {
-  const current = runtime();
-  current.page.items = [notice(1)]; current.page.open(current.page.items[0]);
-  assert.deepEqual(current.opened, [[42, 3]]); assert.equal(current.writes.length, 1);
+  const current = await openInbox();
+  current.page.open(current.page.items[0]);
+  assert.deepEqual(current.opened[0].slice(0, 2), [42, 3]);
+  assert.equal(current.writes.length, 0);
+  current.opened[0][2](42, 3);
+  assert.equal(current.writes.length, 1);
   assert.equal(current.page.items[0].read, false, 'read state waits for the receipt');
   current.writes[0].resolve(); await settle();
   assert.equal(current.page.items[0].read, true); assert.equal(current.session.unreadRefreshes, 1);
   current.page.open(current.page.items[0]);
+  current.opened[1][2](42, 3);
   assert.equal(current.writes.length, 1, 'already-read rows do not submit another write');
   for (const change of ['owner', 'revision']) {
-    const next = runtime();
-    next.page.items = [notice(1)]; next.page.open(next.page.items[0]);
+    const next = await openInbox();
+    next.page.open(next.page.items[0]);
+    next.opened[0][2](42, 3);
     if (change === 'owner') { next.session.user = { id: 8 }; } else { next.session.revision++; }
     next.page.items = [notice(1), notice(2)];
     next.writes[0].resolve(); await settle();
@@ -312,8 +317,9 @@ test('mark-read receipts update the row and badge only for the account that open
 
 test('late mark-read failures remain silent after hiding or changing account', async () => {
   for (const change of ['none', 'hidden', 'owner']) {
-    const { page, writes, session, messages } = runtime();
-    page.visible = true; page.items = [notice(1)]; page.open(page.items[0]);
+    const { page, writes, session, messages, opened } = await openInbox();
+    page.open(page.items[0]);
+    opened[0][2](42, 3);
     if (change === 'hidden') { page.hidden(); }
     if (change === 'owner') { session.user = { id: 8 }; session.revision++; }
     writes[0].reject(new Error('fixture read receipt failure')); await settle();
@@ -340,4 +346,183 @@ test('notification row keys refresh changed content and navigation targets even 
     assert.notEqual(notificationKey(updated), key, `${field} updates must rebuild the row and its click closure`);
   }
   assert.equal(notificationKey(original), key, 'key calculation does not mutate notification content');
+});
+
+async function openInbox(items = [notice(1)]) {
+  const state = runtime();
+  state.page.shown();
+  await finish(state.requests[0],items);
+  return state;
+}
+
+test('inbox: a topic receipt waits for the exact requested floor and runs at most once', async () => {
+  const { page, opened, writes } = await openInbox();
+  page.open(page.items[0]);
+  assert.equal(writes.length,0);
+  assert.deepEqual(opened[0].slice(0,2), [42,3]);
+  const viewed=opened[0][2];
+  viewed(41,3); viewed(42,1);
+  assert.equal(writes.length,0);
+  viewed(42,3); viewed(42,3);
+  assert.equal(writes.length,1);
+  assert.equal(page.items[0].read,false);
+  writes[0].resolve(); await settle();
+  assert.equal(page.items[0].read,true);
+});
+
+test('inbox: a removed or invalid topic cannot acknowledge an unread row through navigation', async () => {
+  for (const id of [0,-1,2.1]) {
+    const { page, opened, writes } = await openInbox([{...notice(2),topicId:id}]);
+    page.open(page.items[0]);
+    assert.deepEqual([opened.length,writes.length],[0,0]);
+  }
+});
+
+test('inbox: callbacks on covered, replaced and pre-monitor account rows are inert', async () => {
+  for (const interrupt of [
+    (page,session) => { session.user = {id:8}; },
+    (page,session) => { session.revision++; },
+    page => { page.active=false; }, page => page.hidden(),
+    page => { page.items=[{...notice(1),topicId:90}]; }
+  ]) {
+    const { page,session,opened,writes } = await openInbox();
+    const item = page.items[0];
+    interrupt(page,session); page.open(item);
+    assert.deepEqual([opened.length,writes.length],[0,0]);
+  }
+});
+
+test('inbox: cancelling a continuation does not replace retained pages or rewind the cursor on return', async () => {
+  const {page,requests} = await openInbox();
+  void page.load(false); await finish(requests[1],[notice(2)],120,true);
+  void page.load(false); page.hidden(); page.shown();
+  assert.equal(requests[2].token.isCancelled,true);
+  assert.equal(requests.length,3);
+  assert.equal(page.notificationOffset,120);
+  assert.deepEqual(page.items.map(v=>v.id),[1,2]);
+  void page.load(false); assert.equal(requests[3].offset,120);
+});
+
+test('inbox: rapid pull callbacks share the current notification refresh', async () => {
+  const {page,requests}=await openInbox();
+  void page.load(true); void page.load(true);
+  assert.equal(requests.length,2);
+  assert.equal(requests[1].token.isCancelled,false);
+});
+
+function badgeRuntime() {
+  const reads=[];
+  class RequestCancellation { cancel(){ this.isCancelled=true; } }
+  const declaration=source('models/ForumSession').replace(/^import .*;\n/gm,'')
+    .replace('@ObservedV2','').replace(/@Trace /g,'');
+  const { ForumSession }=load(declaration,{RequestCancellation,
+    forumApi:{ fetchUnreadSummary:token=>new Promise((resolve,reject)=>reads.push({token,resolve,reject})) }});
+  const session=new ForumSession();
+  session.user={id:7}; session.foreground=true; session.unread=3;
+  return {session,reads};
+}
+test('inbox: a receipt during badge refresh discards a stale response and coalesces one updated summary', async () => {
+  const {session,reads}=badgeRuntime();
+  void session.refreshUnread();
+  void session.refreshUnread(true); void session.refreshUnread(true);
+  assert.equal(reads.length,1);
+  reads[0].resolve({count:9}); await settle();
+  assert.equal(session.unread,3);
+  assert.equal(reads.length,2);
+  reads[1].resolve({count:1}); await settle();
+  assert.equal(session.unread,1);
+});
+
+test('inbox: a topicless notice has an explicit, single read action and never opens a topic', async () => {
+  const {page,opened,writes}=await openInbox([{...notice(4),topicId:0,postNumber:0}]);
+  const action=page.rowAction(page.items[0],true);
+  action(); action();
+  assert.equal(opened.length,0);
+  assert.equal(writes.length,1);
+  writes[0].resolve(); await settle();
+  action();
+  assert.equal(page.items[0].read,true);
+  assert.equal(writes.length,1);
+});
+
+test('inbox: a retained row action or pending viewer cannot mark a new owner even with identical rows', async () => {
+  for (const change of ['owner','revision']) {
+    const {page,session,opened,writes,requests}=await openInbox();
+    const previous=page.rowAction(page.items[0]);
+    previous();
+    if (change==='owner') session.user={id:8};
+    session.revision++; page.accountChanged();
+    await finish(requests[1],[notice(1)]);
+    previous(); opened[0][2](42,3);
+    assert.equal(opened.length,1);
+    assert.equal(writes.length,0);
+    page.rowAction(page.items[0])();
+    opened[1][2](42,3);
+    assert.equal(writes.length,1);
+  }
+});
+
+test('inbox: an older list response cannot undo a confirmed read during a refresh', async () => {
+  const {page,opened,writes,requests}=await openInbox();
+  page.open(page.items[0]); opened[0][2](42,3);
+  void page.load(true);
+  writes[0].resolve(); await settle();
+  await finish(requests[1],[notice(1),notice(2)]);
+  assert.deepEqual(page.items.map(v=>v.read),[true,false]);
+});
+
+test('inbox: concurrent receipts share a write and failure permits a later explicit visit', async () => {
+  const {page,opened,writes}=await openInbox();
+  page.open(page.items[0]); page.open(page.items[0]);
+  opened[0][2](42,3); opened[1][2](42,3);
+  assert.equal(writes.length,1);
+  writes[0].reject(new Error('offline')); await settle();
+  opened[0][2](42,3);
+  assert.equal(writes.length,1);
+  page.open(page.items[0]); opened[2][2](42,3);
+  assert.equal(writes.length,2);
+});
+
+test('inbox: polling, background, stale receipt scope and backoff do not produce extra badge requests', async () => {
+  for (const reason of ['timer','owner','revision','background','backoff','reset']) {
+    const {session,reads}=badgeRuntime();
+    void session.refreshUnread();
+    void session.refreshUnread(reason!=='timer');
+    if(reason==='owner') session.user={id:8};
+    if(reason==='revision') session.revision++;
+    if(reason==='background') session.foreground=false;
+    if(reason==='reset') session.resetUnread();
+    if(reason==='backoff') reads[0].reject(new Error('offline'));
+    else reads[0].resolve({count:5});
+    await settle();
+    assert.equal(reads.length,1,reason);
+    assert.equal(session.unread,reason==='timer'?5:reason==='reset'?0:3,reason);
+    if(reason==='backoff') {
+      await session.refreshUnread(true);
+      assert.equal(reads.length,1);
+    }
+  }
+});
+
+test('inbox: a hidden account change after pagination still reloads the new account on return', async () => {
+  const {page,requests,session}=await openInbox();
+  void page.load(false); await finish(requests[1],[notice(2)],120,true);
+  page.active=false;
+  session.user={id:19}; session.revision++; page.accountChanged();
+  page.hidden(); page.active=true; page.shown();
+  assert.equal(requests.length,3);
+  assert.equal(requests[2].offset,0);
+  assert.deepEqual(page.items,[]);
+});
+
+test('inbox: a detached toast host cannot reject or lock a failed manual read', async () => {
+  const {page,writes,session}=await openInbox([{...notice(4),topicId:0}]);
+  page.getUIContext=()=>({getPromptAction:()=>({showToast:()=>{throw new Error('detached');}})});
+  const first=page.markRead(4,session.user.id,session.revision);
+  writes[0].reject(new Error('offline'));
+  await first;
+  assert.equal(page.items[0].read,false);
+  assert.equal(session.unreadRefreshes,0);
+  page.rowAction(page.items[0],true)();
+  assert.equal(writes.length,2);
 });

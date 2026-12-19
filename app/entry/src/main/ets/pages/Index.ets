@@ -42,6 +42,7 @@ class ForumRoute {
   creatingTopic: boolean = false;
   topicId: number = 0;
   @Trace postNumber: number = 1;
+  onNoticeViewed: (topicId: number, floor: number) => void = (): void => {};
   @Trace replyRevision: number = 0;
   replyTo: number = 0;
   postId: number = 0;
@@ -190,11 +191,12 @@ struct Index {
     this.paths.pushPath({ name: name, param: route });
   }
 
-  private openTopic(id: number, postNumber: number): void {
+  private openTopic(id: number, postNumber: number, viewed?: (topicId: number, floor: number) => void): void {
     if (!Number.isSafeInteger(id) || id <= 0) { return; }
     this.resetNavigation();
     const route: ForumRoute = new ForumRoute();
     route.topicId = id; route.postNumber = Math.max(1, postNumber);
+    if (viewed) { route.onNoticeViewed = viewed; }
     this.pushRoute('topic', route);
   }
 
@@ -463,6 +465,7 @@ struct Index {
   destination(name: string, param: Object) {
     if (name === 'topic') {
       TopicPage({ pins: this.pins, topicId: (param as ForumRoute).topicId,
+        onNoticeViewed: (param as ForumRoute).onNoticeViewed,
         foreground: forumSession.foreground, readerCovered: this.showComposer || this.showBrowser || this.showAuthPopup,
         postNumber: (param as ForumRoute).postNumber, reloadSignal: (param as ForumRoute).replyRevision,
         topInset: this.topInset, bottomInset: this.bottomInset,
@@ -610,7 +613,10 @@ struct Index {
               onReadScroll: (offset: number, state: ScrollState, source: ScrollSource): void => {
                 this.readNavigationScroll(3, offset, state, source);
               },
-              onOpenTopic: (id: number, number: number): void => { this.openTopic(id, number); },
+              onOpenTopic: (id: number, number: number, viewed: (topicId: number, floor: number) => void): void => {
+                if (this.currentIndex === 3 && this.mainPageVisible && !this.showBrowser && !this.showAuthPopup &&
+                  this.paths.size() === 0) { this.openTopic(id, number, viewed); }
+              },
               onLogin: (): void => { this.openLogin(); } })
           }.height('100%')
             .tabBar(new BottomTabBarStyle({ normal: new SymbolGlyphModifier($r('sys.symbol.bell')) }, '消息'))

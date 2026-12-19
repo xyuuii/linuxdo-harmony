@@ -519,6 +519,8 @@ export struct TopicPage {
   @Param pins: TopicPins | undefined = undefined;
   @Param topicId: number = 0;
   @Param postNumber: number = 1;
+  @Event onNoticeViewed: (topicId: number, floor: number) => void = (): void => {};
+  private failedInitialFloor: number = 0;
   @Param reloadSignal: number = 0;
   @Param topInset: number = 0;
   @Param bottomInset: number = 0;
@@ -624,6 +626,7 @@ export struct TopicPage {
   @Monitor('foreground', 'readerCovered', 'showPicture', 'showJump', 'showTopicOptions', 'sharingPanelOpen', 'showFlag', 'showHistory', 'loading')
   readingVisibilityChanged(): void {
     if (!this.foreground) { this.savePinnedFloor(); }
+    this.confirmNotice();
     this.syncReadingContext();
     if (this.foreground && !this.hidden && this.entered) { this.startReadingTimer(); }
     else if (this.readTimer !== 0) { clearInterval(this.readTimer); this.readTimer = 0; }
@@ -715,11 +718,18 @@ export struct TopicPage {
     }
   }
 
+  private confirmNotice(): void {
+    if (!this.foreground || this.postNumber !== this.currentNumber || this.pendingNumber > 0 ||
+      !this.visibleReadPosts.has(this.postNumber) || this.topic?.id !== this.topicId || !this.readingViewportActive()) { return; }
+    this.onNoticeViewed(this.topicId, this.postNumber);
+  }
+
   private postVisibilityChanged(postNumber: number, visible: boolean): void {
     if (visible && postNumber === this.currentNumber) { this.alignRevealedReply(); }
     this.syncReadingContext();
     if (visible) { this.visibleReadPosts.add(postNumber); } else { this.visibleReadPosts.delete(postNumber); }
     this.readTracker?.setPostVisible(postNumber, visible, Date.now());
+    if (visible && postNumber === this.postNumber) { this.confirmNotice(); }
   }
 
   private resetReadingIdentity(): void {
@@ -815,6 +825,7 @@ export struct TopicPage {
 
   @Monitor('session.revision')
   accountChanged(): void {
+    this.failedInitialFloor = 0;
     this.detailRequest?.cancel();
     this.activeShareDismiss = undefined;
     this.sharingPanelOpen = false;
@@ -861,7 +872,7 @@ export struct TopicPage {
     this.loading = false;
     this.refreshing = false;
     this.rebuild();
-    if (!this.hidden && this.entered) { this.reload(this.pendingNumber || this.currentNumber); }
+    if (!this.hidden && this.entered) { this.reload(this.pendingNumber || this.failedInitialFloor || this.currentNumber); }
   }
 
   private signedIn(): boolean {
@@ -1102,6 +1113,7 @@ export struct TopicPage {
       this.releasePendingFloor();
       this.replyAlignmentIndex = this.rows[index].depth > 0 ? index + 2 : -1;
       this.scroller.scrollToIndex(firstPost ? 0 : index + 2, false, ScrollAlign.START);
+      this.confirmNotice();
     }
   }
 
@@ -1166,6 +1178,7 @@ export struct TopicPage {
     if (this.writeBusy) { this.pendingVisibleReload = number; this.refreshing = false; return; }
     if (this.loading) { this.refreshing = false; return; }
     this.pendingVisibleReload = 0;
+    this.failedInitialFloor = 0;
     this.resetReaderControls();
     const request: number = ++this.generation;
     const owner: number = this.session.user?.id || 0;
@@ -1211,6 +1224,7 @@ export struct TopicPage {
       }
     } catch (error) {
       if (request === this.generation && !this.hidden && owner === (this.session.user?.id ?? 0)) {
+        if (!receivedDetail && !this.topic && number > 1) { this.failedInitialFloor = number; }
         // A missing numbered floor or a failed supplemental fetch does not revoke the whole topic.
         if (!receivedDetail && error instanceof ForumApiError &&
           (error.kind === ForumErrorKind.AuthenticationRequired || error.kind === ForumErrorKind.Forbidden ||
@@ -2014,7 +2028,7 @@ export struct TopicPage {
                   Text(this.error).fontSize(14).fontColor($r('app.color.text_primary')).width('100%')
                   Row({ space: 10 }) {
                     Button('重试', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(40)
-                      .enabled(!this.loading && !this.writeBusy).onClick(() => { this.reload(this.pendingNumber || this.currentNumber); })
+                      .enabled(!this.loading && !this.writeBusy).onClick(() => { this.reload(this.pendingNumber || this.failedInitialFloor || this.currentNumber); })
                     Button('登录 / 完成验证', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(40).onClick(this.onLogin)
                   }.width('100%')
                 }.padding(16).backgroundColor($r('app.color.selected_background')).width('100%')
@@ -2119,7 +2133,7 @@ export struct TopicPage {
             })
             .onReachEnd(() => { if (this.entered && !this.showPicture && !this.error) { this.loadSlice(false); } })
         }.height('100%')
-          .layoutWeight(1).onRefreshing(() => { this.reload(this.pendingNumber || this.currentNumber); })
+          .layoutWeight(1).onRefreshing(() => { this.reload(this.pendingNumber || this.failedInitialFloor || this.currentNumber); })
       }.width('100%').height('100%')
       if (!this.showPicture) {
         this.readerHeader()
@@ -2153,7 +2167,7 @@ export struct TopicPage {
         const newTarget: boolean = !this.entered || this.postNumber !== this.lastInputNumber ||
           this.reloadSignal !== this.handledReloadSignal;
         if (newTarget) { this.restoreOwnerPin = false; }
-        const number: number = newTarget ? this.postNumber : this.pendingNumber || this.currentNumber;
+        const number: number = newTarget ? this.postNumber : this.pendingNumber || this.failedInitialFloor || this.currentNumber;
         this.lastInputNumber = this.postNumber;
         this.handledReloadSignal = this.reloadSignal;
         this.entered = true;
