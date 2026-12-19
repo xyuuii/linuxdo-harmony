@@ -194,3 +194,35 @@ test('the production topic-search page preserves multiple floor hits and rejects
   assert.equal(page.postMatches.length, 0);
   assert.match(page.error, /未保持指定范围/);
 });
+
+test('only explicit unfiltered global submissions open a link, without a search or history write', () => {
+  const code = readFileSync(new URL('../app/entry/src/main/ets/pages/SearchPage.ets', import.meta.url), 'utf8');
+  const methods = code.slice(code.indexOf('  get directTopic()'), code.indexOf('  private async search(reset:'));
+  const clear = code.slice(code.indexOf('  private clearResults()'), code.indexOf('  private criteria()'));
+  const { parseTopicLink } = load('services/TopicLink.ets');
+  const compiled = ts.transpileModule('export class Search {\n' + methods + clear + '\n}', {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const module = { exports: {} };
+  new Function('module', 'exports', 'parseTopicLink', compiled)(module, module.exports, parseTopicLink);
+  const page = new module.exports.Search();
+  const opened = [];
+  let searches = 0, cancelled = 0;
+  const query = '  https://linux.do/t/topic/42/17?u=guest#reply  ';
+  Object.assign(page, { active: true, visible: true, topicScopeId: 0, filterCount: 0, query, busy: true,
+    resumeSearch: true, request: { cancel: () => { ++cancelled; } }, search: () => { ++searches; },
+    onOpenTopic: (...args) => opened.push(args) });
+  page.submitSearch();
+  assert.deepEqual(opened, [[42, 17]]);
+  assert.equal(searches, 0);
+  assert.equal(cancelled, 1);
+  assert.equal(page.resumeSearch, false);
+  assert.equal(page.query, '');
+  for (const [topicScopeId, filterCount, text] of [[42, 0, query], [0, 1, query], [0, 0, '普通查询'],
+    [0, 0, 'https://linux.do.evil.test/t/42']]) {
+    Object.assign(page, { topicScopeId, filterCount, query: text });
+    page.submitSearch();
+  }
+  assert.equal(searches, 4);
+  assert.equal(opened.length, 1);
+});

@@ -706,3 +706,157 @@ test('leaving the reader, opening an image and switching accounts cancel the end
     assert.equal(page.endFeedbackProgress, 0, 'A cancelled callback must not revive a hidden or former-account hint.');
   }
 });
+
+const { TopicPins } = load(source('services/TopicPins').replace(/^import .*;\n/gm, ''));
+function localPins() {
+  const values = new Map();
+  const storage = {
+    get: async (key, fallback) => values.get(key) ?? fallback,
+    put: async (key, value) => { values.set(key, value); },
+    flush: async () => {}
+  };
+  return { values, storage, pins: new TopicPins(async () => storage) };
+}
+
+test('pin from the actual reader, scroll in threaded order, hide, reopen from disk and unpin', async () => {
+  const { page, session } = readerRuntime();
+  const { pins, values, storage } = localPins();
+  await pins.load(7);
+  Object.assign(page, { pins, topicId: 100, topicOwnerId: 7, entered: true, showTopicOptions: true,
+    topic: { id: 100, title: '长帖', postStream: { stream: [1, 23, 12] } },
+    rows: [1, 23, 12].map(id => ({ post: imagePost(id, 'mock body must not persist') })) });
+  await page.togglePin();
+  assert.equal(page.showTopicOptions, false);
+  assert.equal(page.pinned, true);
+  assert.deepEqual(pins.entries, [{ id: 100, title: '长帖', floor: 1 }]);
+  page.nativeIndexChanged(0, 4, 3);
+  page.settleReaderScroll();
+  await pins.load(7);
+  assert.equal(pins.entries[0].floor, 23);
+  page.nativeIndexChanged(0, 4, 4);
+  page.hideFromNavigation();
+  await pins.load(7);
+  assert.deepEqual(JSON.parse(values.get('pins_7')), [{ id: 100, title: '长帖', floor: 12 }]);
+  page.pins = new TopicPins(async () => storage);
+  await page.pins.load(7);
+  assert.equal(page.pins.find(7, 100).floor, 12);
+  page.hidden = false;
+  session.user = { id: 8 };
+  assert.equal(page.pinned, false);
+  await page.togglePin();
+  assert.equal(page.pins.find(7, 100).floor, 12);
+  session.user = { id: 7 };
+  await page.togglePin();
+  assert.equal(page.pinned, false);
+  assert.equal(values.get('pins_7'), '[]');
+});
+
+test('missing targets, pending jumps and unconfirmed sessions do not overwrite a saved floor', async () => {
+  const { pins } = localPins();
+  const { page, session } = readerRuntime();
+  await pins.load(7);
+  await pins.setPinned(7, { id: 100, title: '追更', floor: 23 }, true);
+  Object.assign(page, { pins, topicId: 100, topicOwnerId: 7, entered: true,
+    topic: { id: 100, title: '追更' }, rows: [{ post: imagePost(1, '') }], currentNumber: 5 });
+  page.savePinnedFloor();
+  page.currentNumber = 1;
+  page.pendingNumber = 23;
+  page.savePinnedFloor();
+  page.pendingNumber = 0;
+  session.lastError = 'fixture';
+  page.savePinnedFloor();
+  await pins.load(7);
+  assert.equal(pins.entries[0].floor, 23);
+  session.lastError = '';
+  page.foreground = false;
+  page.readingVisibilityChanged();
+  await pins.load(7);
+  assert.equal(pins.entries[0].floor, 1);
+});
+
+test('account changes clear pins immediately, even while the old owner is writing', async () => {
+  const { pins, values, storage } = localPins();
+  await pins.load(7);
+  const gate = Promise.withResolvers();
+  storage.flush = () => gate.promise;
+  const old = pins.setPinned(7, { id: 42, title: 'A', floor: 4 }, true);
+  const switched = pins.load(8);
+  assert.deepEqual(pins.entries, []);
+  assert.equal(pins.ready, false);
+  gate.resolve();
+  await Promise.all([old, switched]);
+  assert.equal(pins.ownerId, 8);
+  assert.deepEqual(pins.entries, []);
+  await pins.setPinned(7, { id: 42, title: 'late', floor: 8 }, true);
+  await pins.setPinned(8, { id: 42, title: 'B', floor: 9 }, true);
+  await pins.load(0);
+  assert.deepEqual(pins.entries, []);
+  await pins.setPinned(0, { id: 42, title: 'Guest', floor: 1 }, true);
+  assert.deepEqual([7, 8, 0].map(owner => JSON.parse(values.get('pins_' + owner))[0].title), ['A', 'B', 'Guest']);
+  await pins.load(7);
+  assert.equal(pins.find(7, 42).floor, 4);
+});
+
+test('ordered progress updates cannot revive a removed pin, failed persistence leaves no false success', async () => {
+  const { pins, storage, values } = localPins();
+  await pins.load(7);
+  const pin = { id: 3, title: '精简', floor: 1 };
+  storage.flush = async () => { throw new Error('disk full'); };
+  await pins.setPinned(7, pin, true);
+  assert.match(pins.error, /失败/);
+  assert.equal(pins.busy, false);
+  assert.deepEqual(pins.entries, []);
+  assert.equal(values.get('pins_7'), '[]');
+  storage.flush = async () => {};
+  await pins.setPinned(7, pin, true);
+  await Promise.all([
+    pins.rememberFloor(7, { ...pin, floor: 2 }),
+    pins.setPinned(7, pin, false),
+    pins.rememberFloor(7, { ...pin, floor: 3 })
+  ]);
+  assert.equal(pins.error, '');
+  assert.deepEqual(pins.entries, []);
+  assert.equal(values.get('pins_7'), '[]');
+});
+
+test('invalid pin storage is retryable, malformed rows drop out, a full list never silently evicts a topic', async () => {
+  const { pins, values } = localPins();
+  values.set('pins_7', 'not-json');
+  await pins.load(7);
+  assert.equal(pins.ready, false);
+  assert.match(pins.error, /读取/);
+  assert.equal(values.get('pins_7'), 'not-json');
+  const pin = { id: 1, title: '保留', floor: 2 };
+  values.set('pins_7', JSON.stringify([null, pin, pin, { ...pin, id: -1 }, { ...pin, floor: 1.5 },
+    { ...pin, id: 2, title: '  ' }]));
+  await pins.load(7);
+  assert.deepEqual(pins.entries, [pin]);
+  for (let id = 2; id <= 41; ++id) { await pins.setPinned(7, { ...pin, id }, true); }
+  assert.equal(pins.entries.length, 40);
+  assert.match(pins.error, /已满/);
+  assert.deepEqual(pins.find(7, 1), pin);
+  assert.equal(pins.find(7, 41), undefined);
+});
+
+test('only deliberate scrolling releases a missing target and resumes at the visible threaded row', async () => {
+  const { pins } = localPins();
+  const { page } = readerRuntime();
+  await pins.load(7);
+  await pins.setPinned(7, { id: 100, title: '追更', floor: 23 }, true);
+  const posts = [1, 21, 24].map(id => imagePost(id, 'mock'));
+  Object.assign(page, { pins, topicId: 100, topicOwnerId: 7, entered: true, pendingNumber: 23,
+    topic: { id: 100, title: '追更', postStream: { stream: [1, 21, 24] } },
+    posts, rows: posts.map(post => ({ post })) });
+  page.nativeIndexChanged(0, 4, 3);
+  page.readScroll(12, ScrollState.Scroll, ScrollSource.SCROLLER);
+  page.settleReaderScroll();
+  await pins.load(7);
+  assert.equal(page.pendingNumber, 23);
+  assert.equal(pins.entries[0].floor, 23);
+  page.readScroll(12, ScrollState.Scroll, ScrollSource.DRAG);
+  page.settleReaderScroll();
+  await pins.load(7);
+  assert.equal(page.pendingNumber, 0);
+  assert.equal(page.currentNumber, 21);
+  assert.equal(pins.entries[0].floor, 21);
+});

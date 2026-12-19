@@ -1,3 +1,4 @@
+import { TopicPin, TopicPins } from '../services/TopicPins';
 import { uiMaterial } from '@kit.ArkUI';
 import { Category, TopicFeedFilterOption, topicFeedFilters } from '../models/ForumModels';
 import { AppearanceSettings } from '../models/AppearanceSettings';
@@ -21,6 +22,7 @@ export struct HomeTopicFeed {
   @Param reloadSignal: number = 0;
   @Param refreshTopSignal: number = 0;
   @Param active: boolean = true;
+  @Param pins: TopicPins | undefined = undefined;
   @Param ownerId: number = 0;
   @Param barsCollapsed: boolean = false;
   @Param appearance: AppearanceSettings = new AppearanceSettings();
@@ -42,6 +44,7 @@ export struct HomeTopicFeed {
   @Local selectedTag: string = '';
   @Local sortIndex: number = 0;
   @Local periodIndex: number = 1;
+  @Local showPins: boolean = false;
   @Local showTaxonomy: boolean = false;
   @Local taxonomyTagMode: boolean = false;
   @Local pages: HomeFeedPage[] = topicFeedFilters.map((_filter: TopicFeedFilterOption, index: number): HomeFeedPage =>
@@ -67,6 +70,7 @@ export struct HomeTopicFeed {
       this.targetIndex = this.filterIndex;
     }
     this.mounted = true;
+    void this.pins?.load(this.ownerId);
     this.refreshCurrentFromTop();
   }
 
@@ -77,6 +81,8 @@ export struct HomeTopicFeed {
     // Taxonomy can contain account-only categories and tags; do not retain
     // their names or request scope after logout or an account switch.
     this.firstPageReady = false;
+    this.showPins = false;
+    void this.pins?.load(this.ownerId);
     this.showTaxonomy = false;
     this.selectedCategoryId = 0; this.selectedCategoryName = ''; this.selectedTag = '';
   }
@@ -133,6 +139,60 @@ export struct HomeTopicFeed {
   private readPageScroll(page: HomeFeedPage, offset: number, state: ScrollState, source: ScrollSource): void {
     if (!this.active || !this.mounted || page.index !== this.filterIndex) { return; }
     this.onReadScroll(offset, state, source, page.scroller.currentOffset().yOffset + this.contentTopInset <= 1);
+  }
+
+  private openPin(pin: TopicPin): void {
+    const current: TopicPin | undefined = this.pins?.find(this.ownerId, pin.id);
+    if (!this.active || !this.showPins || this.pins?.busy || current === undefined) { return; }
+    this.showPins = false;
+    this.onOpenTopic(current.id, current.floor);
+  }
+
+  @LocalBuilder
+  pinnedTopicsSheet() {
+    Column({ space: 10 }) {
+      Text('本机固定话题').fontSize(21).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+        .height(48).width('100%')
+      if (this.pins?.ownerId === this.ownerId && this.pins?.error) {
+        Text(this.pins?.error ?? '').fontColor($r('app.color.text_secondary')).fontSize(14)
+      }
+      if (this.pins?.ownerId === this.ownerId && this.pins?.ready) {
+        if (this.pins?.entries.length === 0) {
+          Text('暂无固定话题').fontColor($r('app.color.text_secondary')).layoutWeight(1)
+        } else {
+          List() {
+            ForEach(this.pins?.entries ?? [], (pin: TopicPin) => {
+              ListItem() {
+                Row({ space: 6 }) {
+                  Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+                    Row({ space: 10 }) {
+                      Text(pin.title).fontSize(16).fontColor($r('app.color.text_primary')).maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+                      Text(`#${pin.floor}`).fontSize(14).fontColor($r('app.color.accent'))
+                    }.width('100%')
+                  }.layoutWeight(1).height(64).padding(0).backgroundColor(Color.Transparent)
+                    .accessibilityText(`${pin.title}，续读第 ${pin.floor} 楼`).id(`pin_open_${pin.id}`)
+                    .enabled(!this.pins?.busy).onClick((): void => { this.openPin(pin); })
+                  Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+                    SymbolGlyph($r('sys.symbol.xmark')).fontSize(14).fontColor([$r('app.color.text_secondary')])
+                  }.width(44).height(44).backgroundColor(Color.Transparent).enabled(!this.pins?.busy)
+                    .accessibilityText(`取消固定 ${pin.title}`).id(`pin_remove_${pin.id}`)
+                    .onClick((): void => {
+                      if (this.showPins && this.pins?.find(this.ownerId, pin.id) !== undefined) {
+                        void this.pins?.setPinned(this.ownerId, pin, false);
+                      }
+                    })
+                }.width('100%')
+              }
+            }, (pin: TopicPin): string => `${this.ownerId}_${pin.id}_${pin.floor}_${pin.title}`)
+          }.width('100%').layoutWeight(1).divider({ strokeWidth: 0.5, color: $r('app.color.divider') })
+        }
+      } else if (this.pins?.error) {
+        Button('重试', { buttonStyle: ButtonStyleMode.TEXTUAL }).onClick((): void => { void this.pins?.load(this.ownerId); })
+      } else {
+        LoadingProgress().width(32).height(32)
+      }
+    }.width('100%').height('100%').padding({ left: 20, right: 12, top: 8, bottom: 20 })
   }
 
   @LocalBuilder
@@ -209,7 +269,13 @@ export struct HomeTopicFeed {
   homeHeader() {
     Column() {
       Row({ space: 8 }) {
-        Blank().width(44)
+        Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          SymbolGlyph($r('sys.symbol.pin')).fontSize(21).fontColor([$r('app.color.text_primary')])
+        }.width(44).height(44).backgroundColor(Color.Transparent).systemMaterial(uiMaterial.Material.empty)
+          .id('home_topic_pins').accessibilityText('本机固定话题')
+          .onClick((): void => { this.showPins = true; })
+          .bindSheet($$this.showPins, this.pinnedTopicsSheet, { height: SheetSize.MEDIUM, dragBar: true,
+            showClose: true, backgroundColor: $r('app.color.surface') })
         Row({ space: 5 }) {
           Image($r('app.media.app_icon')).width(24).height(24).borderRadius(12).accessibilityLevel('no')
           Text('LINUX DO').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.text_primary'))

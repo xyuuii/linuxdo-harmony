@@ -1,3 +1,4 @@
+import { parseTopicLink, TopicLink } from '../services/TopicLink';
 import { common } from '@kit.AbilityKit';
 import { Category, flattenCategories, TopicListItem, ForumSearchPostMatch, SearchOrder, SearchOrderOption, SearchPage as SearchResultPage, searchOrders } from '../models/ForumModels';
 import { forumSession } from '../models/ForumSession';
@@ -215,6 +216,22 @@ export struct SearchPage {
     if (this.query.trim()) { void this.search(true); } else { this.clearResults(); }
   }
 
+  @Computed
+  get directTopic(): TopicLink | undefined {
+    return this.topicScopeId === 0 && this.filterCount === 0 ? parseTopicLink(this.query) : undefined;
+  }
+
+  private submitSearch(): void {
+    if (!this.active || !this.visible) { return; }
+    const target: TopicLink | undefined = this.directTopic;
+    if (target === undefined) { void this.search(true); return; }
+    this.resumeSearch = false;
+    this.clearResults();
+    this.query = '';
+    this.submittedQuery = '';
+    this.onOpenTopic(target.id, target.number);
+  }
+
   private async search(reset: boolean): Promise<void> {
     if (!this.active || !this.visible || (this.busy && !reset)) { return; }
     const compiled: ForumSearchQuery = reset ? buildForumSearchQuery(this.criteria(), this.topicScopeId) : { query: this.submittedQuery, error: '' };
@@ -350,12 +367,12 @@ export struct SearchPage {
         Text(this.topicScopeId > 0 ? '搜索本话题' : '搜索').fontSize(20).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
           .textAlign(TextAlign.Center).width('100%').height(48)
         Row({ space: 10 }) {
-          Search({ value: this.query, placeholder: this.topicScopeId > 0 ? '在本话题中搜索帖子' : '搜索话题和帖子内容' })
-            .searchButton('搜索').height(46).backgroundColor($r('app.color.page_background'))
+          Search({ value: this.query, placeholder: this.topicScopeId > 0 ? '在本话题中搜索帖子' : '搜索内容或粘贴话题链接' })
+            .searchButton(this.directTopic === undefined ? '搜索' : '打开').height(46).backgroundColor($r('app.color.page_background'))
             .fontColor($r('app.color.text_primary')).placeholderColor($r('app.color.text_secondary'))
             .textFont({ size: 16 }).borderRadius(16).layoutWeight(1)
             .onChange((value: string): void => { this.query = value; if (!value.trim()) { this.clearResults(); } })
-            .onSubmit((): void => { void this.search(true); }).id('forum_search')
+            .onSubmit((): void => { this.submitSearch(); }).id('forum_search')
           Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
             SymbolGlyph($r('sys.symbol.slider_horizontal_2')).fontSize(22).fontColor([this.filterCount > 0 ? $r('app.color.accent') : $r('app.color.text_primary')])
           }.width(44).height(44).backgroundColor(Color.Transparent).systemMaterial(materialFor(this.appearance))

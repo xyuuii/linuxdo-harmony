@@ -100,7 +100,7 @@ test('the native dismiss event releases the share listener and restores the cove
 
 const pageSource = source('pages/TopicPage');
 const helpersStart = pageSource.indexOf('function postWithBoosts(');
-const helpersEnd = pageSource.indexOf('interface TopicLink', helpersStart);
+const helpersEnd = pageSource.indexOf('const POST_ATTACHMENT_EXTENSIONS', helpersStart);
 const actionsStart = pageSource.indexOf('  private async quotePost(');
 const actionsEnd = pageSource.indexOf('  private async react(', actionsStart);
 const mergeStart = pageSource.indexOf('  private mergePosts(');

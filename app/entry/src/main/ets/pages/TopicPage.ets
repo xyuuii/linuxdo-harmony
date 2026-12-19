@@ -1,3 +1,5 @@
+import { parseTopicLink, TopicLink } from '../services/TopicLink';
+import { TopicPin, TopicPins } from '../services/TopicPins';
 import { ReaderGlassSurface } from '../components/ReaderGlassSurface';
 import { MaterialBarHost } from '../components/MaterialBarHost';
 import { BoostBubble } from '../components/BoostBubble';
@@ -166,8 +168,6 @@ function postWithBookmark(post: Post, bookmarkId: number): Post {
   return updated;
 }
 
-interface TopicLink { id: number; number: number; }
-
 const POST_ATTACHMENT_EXTENSIONS: string[] = ['zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'bz2', 'xz',
   'apk', 'apks', 'xapk', 'ipa', 'exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'pdf', 'doc', 'docx',
   'xls', 'xlsx', 'ppt', 'pptx', 'csv', 'txt', 'json', 'xml', 'yaml', 'yml', 'toml', 'ini', 'conf',
@@ -179,21 +179,6 @@ export function isPostAttachmentUrl(url: string): boolean {
   if (POST_ATTACHMENT_EXTENSIONS.includes(extension)) { return true; }
   return /\/uploads\/(?:short-url|default)\//.test(path) &&
     !['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif', 'heic'].includes(extension);
-}
-
-export function parseTopicLink(url: string): TopicLink | undefined {
-  const match: RegExpExecArray | null = /^https:\/\/(?:www\.)?linux\.do(?::443)?(\/[^?#]*)/i.exec(url);
-  if (match === null) { return undefined; }
-  const parts: string[] = match[1].split('/').filter((part: string): boolean => part.length > 0);
-  if (parts[0] !== 't' || parts.length < 2) { return undefined; }
-  const first: number = Number(parts[1]);
-  if (Number.isInteger(first) && first > 0) {
-    const number: number = parts.length > 2 ? Number(parts[2]) : 1;
-    return { id: first, number: Number.isInteger(number) && number > 0 ? number : 1 };
-  }
-  const id: number = parts.length > 2 ? Number(parts[2]) : 0;
-  const number: number = parts.length > 3 ? Number(parts[3]) : 1;
-  return Number.isInteger(id) && id > 0 ? { id: id, number: Number.isInteger(number) && number > 0 ? number : 1 } : undefined;
 }
 
 @ComponentV2
@@ -511,6 +496,7 @@ struct TopicPostCard {
 
 @ComponentV2
 export struct TopicPage {
+  @Param pins: TopicPins | undefined = undefined;
   @Param topicId: number = 0;
   @Param postNumber: number = 1;
   @Param reloadSignal: number = 0;
@@ -606,9 +592,46 @@ export struct TopicPage {
 
   @Monitor('foreground', 'readerCovered', 'showPicture', 'showJump', 'showTopicOptions', 'sharingPanelOpen', 'showFlag', 'showHistory', 'loading')
   readingVisibilityChanged(): void {
+    if (!this.foreground) { this.savePinnedFloor(); }
     this.syncReadingContext();
     if (this.foreground && !this.hidden && this.entered) { this.startReadingTimer(); }
     else if (this.readTimer !== 0) { clearInterval(this.readTimer); this.readTimer = 0; }
+  }
+
+  @Computed
+  get pinned(): boolean { return this.pins?.find(this.session.user?.id ?? 0, this.topicId) !== undefined; }
+
+  private currentPin(): TopicPin | undefined {
+    if (this.topic === undefined || this.topic.id !== this.topicId || this.hidden || this.pendingNumber > 0 ||
+      this.session.loading || !!this.session.lastError ||
+      this.topicOwnerId !== (this.session.user?.id ?? 0) ||
+      !this.rows.some((row: TopicTreeRow): boolean => row.post.postNumber === this.currentNumber)) { return undefined; }
+    return { id: this.topicId, title: this.topic.title, floor: this.currentNumber };
+  }
+
+  private savePinnedFloor(): void {
+    if (!this.pinned) { return; }
+    const pin: TopicPin | undefined = this.currentPin();
+    if (pin !== undefined) { void this.pins?.rememberFloor(this.topicOwnerId, pin); }
+  }
+
+  private async togglePin(): Promise<void> {
+    const owner: number = this.session.user?.id ?? 0;
+    const pins: TopicPins | undefined = this.pins;
+    if (pins === undefined || pins.busy || this.hidden || this.topicOwnerId !== owner) { return; }
+    if (!pins.ready || pins.ownerId !== owner) { await pins.load(owner); return; }
+    const existing: TopicPin | undefined = pins.find(owner, this.topicId);
+    const pin: TopicPin | undefined = existing ?? this.currentPin();
+    if (pin === undefined) {
+      try {
+        this.getUIContext().getPromptAction().showToast({
+          message: this.session.loading || this.session.lastError ? '请先确认登录状态' : '请先定位到可阅读的楼层' });
+      } catch { /* The destination may have closed. */ }
+      return;
+    }
+    await pins.setPinned(owner, pin, existing === undefined);
+    if (this.hidden || owner !== (this.session.user?.id ?? 0) || pins.ownerId !== owner) { return; }
+    if (!pins.error) { this.showTopicOptions = false; }
   }
 
   private syncReadingContext(): void {
@@ -738,6 +761,8 @@ export struct TopicPage {
 
   @Monitor('session.revision')
   accountChanged(): void {
+    this.showTopicOptions = false;
+    void this.pins?.load(this.session.user?.id ?? 0);
     this.resetReadingIdentity();
     this.quoteRequest?.cancel(); this.quoteRequest = undefined; this.showFlag = false; this.flagTarget = undefined;
     this.showHistory = false; this.historyTarget = undefined;
@@ -851,6 +876,11 @@ export struct TopicPage {
     const userDriven: boolean = source === ScrollSource.DRAG || source === ScrollSource.FLING ||
       source === ScrollSource.OTHER_USER_INPUT;
     if (userDriven && Number.isFinite(offset) && offset !== 0 && !blocked) {
+      // A deleted target must not freeze progress after the reader deliberately scrolls away.
+      if (this.pendingNumber > 0 && this.viewportAnchorNumber > 0 &&
+        !this.posts.some((post: Post): boolean => post.postNumber === this.pendingNumber)) {
+        this.pendingNumber = 0;
+      }
       this.preserveRequestedFloor = false;
       this.applyViewportReadingAnchor();
     }
@@ -872,6 +902,7 @@ export struct TopicPage {
   }
 
   private settleReaderScroll(): void {
+    if (this.foreground && this.readingViewportActive()) { this.savePinnedFloor(); }
     this.scrollPolicy.reset();
     if (this.endFeedbackProgress <= 0 || this.hidden || this.showPicture || !this.topicEnded) { return; }
     if (this.appearance.reduceMotion) { this.endFeedbackProgress = 1; }
@@ -1522,6 +1553,13 @@ export struct TopicPage {
             if (this.topic !== undefined) { this.topic.details.notificationLevel = level; }
           } })
         Divider().color($r('app.color.divider'))
+        Button(this.pins?.ready ? (this.pinned ? '取消固定' : '固定到本机') : '重新读取固定话题',
+          { buttonStyle: ButtonStyleMode.TEXTUAL }).width('100%').height(48).id('topic_pin')
+          .enabled(!this.loading && !this.pins?.busy && this.topic !== undefined && (!!this.pins?.ready || !!this.pins?.error))
+          .onClick((): void => { void this.togglePin(); })
+        if (this.pins?.error) {
+          Text(this.pins?.error ?? '').fontSize(14).fontColor($r('app.color.text_secondary')).width('100%').textAlign(TextAlign.Center)
+        }
         Button(this.topicBookmarkId > 0 ? '取消收藏话题' : '收藏话题',
           { buttonStyle: ButtonStyleMode.TEXTUAL }).width('100%').height(48)
           .enabled(!this.loading && !this.writeBusy && this.topic !== undefined)
@@ -1832,6 +1870,7 @@ export struct TopicPage {
       .onBackPressed((): boolean => { if (this.showPicture) { this.showPicture = false; return true; } return false; })
       .onShown(() => {
         this.hidden = false;
+        void this.pins?.load(this.session.user?.id ?? 0);
         this.loading = false;
         const number: number = !this.entered || this.postNumber !== this.lastInputNumber ||
           this.reloadSignal !== this.handledReloadSignal ? this.postNumber : this.currentNumber;
@@ -1842,7 +1881,7 @@ export struct TopicPage {
         this.startReadingTimer();
         this.reload(number);
       })
-      .onHidden(() => { this.dismissEndFeedback(); this.scrollPolicy.reset(); this.showPicture = false;
+      .onHidden(() => { this.savePinnedFloor(); this.dismissEndFeedback(); this.scrollPolicy.reset(); this.showPicture = false;
         this.quoteRequest?.cancel(); this.quoteRequest = undefined; this.showFlag = false; this.flagTarget = undefined;
         this.showHistory = false; this.historyTarget = undefined;
         this.hidden = true; this.syncReadingContext(); void this.flushReadingTimings(true);

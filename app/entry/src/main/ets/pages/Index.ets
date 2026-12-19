@@ -1,3 +1,5 @@
+import { preferences } from '@kit.ArkData';
+import { TopicPins } from '../services/TopicPins';
 import { HdsNavigation, HdsTabs, HdsTabsController } from '@kit.UIDesignKit';
 import { SymbolGlyphModifier, window, KeyboardAvoidMode as UIKeyboardAvoidMode } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
@@ -59,6 +61,8 @@ class ForumRoute {
 struct Index {
   @Env(SystemProperties.WINDOW_AVOID_AREA) windowAreas: window.UIEnvWindowAvoidAreaInfoVP;
   @Local appearance: AppearanceSettings = loadAppearanceSettings();
+  @Local pins: TopicPins = new TopicPins((): Promise<preferences.Preferences> =>
+    preferences.getPreferences(this.getUIContext().getHostContext() as common.UIAbilityContext, { name: 'forum_topic_pins_v1' }));
   @Local currentIndex: number = 0;
   @Local paths: NavPathStack = new NavPathStack();
   @Local dataVersion: number = 0;
@@ -458,7 +462,7 @@ struct Index {
   @Builder
   destination(name: string, param: Object) {
     if (name === 'topic') {
-      TopicPage({ topicId: (param as ForumRoute).topicId,
+      TopicPage({ pins: this.pins, topicId: (param as ForumRoute).topicId,
         foreground: forumSession.foreground, readerCovered: this.showComposer || this.showBrowser || this.showAuthPopup,
         postNumber: (param as ForumRoute).postNumber, reloadSignal: (param as ForumRoute).replyRevision,
         topInset: this.topInset, bottomInset: this.bottomInset,
@@ -552,7 +556,7 @@ struct Index {
       HdsNavigation(this.paths) {
         HdsTabs({ controller: this.controller, index: this.currentIndex }) {
           TabContent() {
-            HomeTopicFeed({ appearance: this.appearance, reloadSignal: this.dataVersion,
+            HomeTopicFeed({ pins: this.pins, appearance: this.appearance, reloadSignal: this.dataVersion,
               ownerId: forumSession.user?.id ?? 0,
               barsCollapsed: this.navigationCollapsed,
               refreshTopSignal: this.latestRefreshSignal,
