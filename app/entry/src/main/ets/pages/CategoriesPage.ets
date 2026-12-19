@@ -14,6 +14,7 @@ export struct CategoriesPage {
   @Param appearance: AppearanceSettings = loadAppearanceSettings();
   @Param active: boolean = true;
   @Param reloadSignal: number = 0;
+  @Param ownerId: number = 0;
   @Param listScroller: Scroller = new Scroller();
   @Param topInset: number = 0;
   @Param bottomInset: number = 0;
@@ -43,6 +44,8 @@ export struct CategoriesPage {
   private searchTimer: number = -1;
   private visible: boolean = false;
   private reloadOnShow: boolean = true;
+  private lastLoadReset: boolean = true;
+  private listOwner: number = 0;
 
   @Computed
   get categoryRows(): DirectoryCategoryRow[] { return directoryCategoryRows(this.categories, this.query, this.expandedIds); }
@@ -68,11 +71,14 @@ export struct CategoriesPage {
     return '查找群组';
   }
 
-  @Monitor('reloadSignal')
+  @Monitor('reloadSignal', 'ownerId')
   reload(): void {
-    this.stopRequests(); this.categories = []; this.tags = []; this.badges = []; this.groups = [];
+    if (this.listOwner !== this.ownerId) {
+      this.listOwner = this.ownerId;
+      this.query = ''; this.searchVisible = false;
+    }
+    this.resetRemoteRows(); this.categories = []; this.badges = [];
     this.expandedIds = []; this.expandedBadgeIds = []; this.expandedGroupIds = [];
-    this.hasMore = false; this.pageIndex = 0; this.reloadOnShow = true;
     if (this.visible && this.active) { void this.load(true); }
   }
   @Monitor('active')
@@ -85,19 +91,30 @@ export struct CategoriesPage {
     this.request?.cancel(); this.request = undefined; this.loading = false; this.refreshing = false;
     if (this.searchTimer >= 0) { clearTimeout(this.searchTimer); this.searchTimer = -1; }
   }
+  private resetRemoteRows(): void {
+    this.stopRequests();
+    this.tags = []; this.groups = []; this.total = 0;
+    this.hasMore = false; this.pageIndex = 0; this.error = ''; this.needsVerification = false;
+    this.lastLoadReset = true; this.reloadOnShow = true;
+  }
+  private changeTagOrder(): void {
+    this.alphabetical = !this.alphabetical;
+    this.resetRemoteRows();
+    this.listScroller.scrollEdge(Edge.Top);
+    void this.load(true);
+  }
   private chooseSection(next: DirectorySection): void {
     if (this.section === next) { return; }
-    this.stopRequests(); this.section = next; this.query = ''; this.pageIndex = 0;
-    this.hasMore = false; this.error = ''; this.reloadOnShow = true;
+    this.resetRemoteRows(); this.section = next; this.query = '';
     this.listScroller.scrollEdge(Edge.Top);
     void this.load(true);
   }
   private searchChanged(value: string): void {
+    if (this.query === value) { return; }
     this.query = value;
-    if (this.searchTimer >= 0) { clearTimeout(this.searchTimer); this.searchTimer = -1; }
     if (this.section === DirectorySection.Tags || this.section === DirectorySection.Groups) {
-      this.request?.cancel(); this.loading = false; this.hasMore = false; this.pageIndex = 0; this.reloadOnShow = true;
-      if (this.section === DirectorySection.Tags) { this.tags = []; } else { this.groups = []; }
+      this.resetRemoteRows();
+      this.listScroller.scrollEdge(Edge.Top);
       this.searchTimer = setTimeout((): void => { this.searchTimer = -1; void this.load(true); }, 250);
     }
   }
@@ -117,13 +134,16 @@ export struct CategoriesPage {
 
   private async load(reset: boolean): Promise<void> {
     if (!this.active || !this.visible || (!reset && (this.loading || !this.hasMore))) { return; }
+    if (this.listOwner !== this.ownerId) { this.reload(); return; }
+    if (this.searchTimer >= 0) { clearTimeout(this.searchTimer); this.searchTimer = -1; }
     this.request?.cancel();
     const request: RequestCancellation = new RequestCancellation();
     const section: DirectorySection = this.section;
     const term: string = this.query;
     const page: number = reset ? 0 : this.pageIndex + 1;
     this.request = request; this.loading = true; this.error = ''; this.needsVerification = false;
-    this.reloadOnShow = true;
+    this.lastLoadReset = reset;
+    this.reloadOnShow = reset;
     try {
       if (section === DirectorySection.Categories) {
         const result: Category[] = await forumApi.fetchCategories(reset, request);
@@ -157,7 +177,7 @@ export struct CategoriesPage {
     } finally { if (this.request === request) { this.loading = false; this.refreshing = false; } }
   }
   private isCurrent(request: RequestCancellation, section: DirectorySection, term: string): boolean {
-    return this.visible && this.active && this.request === request && !request.isCancelled && this.section === section &&
+    return this.listOwner === this.ownerId && this.visible && this.active && this.request === request && !request.isCancelled && this.section === section &&
       (section === DirectorySection.Categories || section === DirectorySection.Badges || this.query === term);
   }
 
@@ -299,10 +319,12 @@ export struct CategoriesPage {
       }
       if (this.section === DirectorySection.Tags) {
         Row() {
-          Text(`${this.total} 个标签`).fontSize(11).fontColor($r('app.color.text_secondary')).layoutWeight(1)
+          if (this.tags.length || (!this.loading && !this.error)) {
+            Text(`${this.total} 个标签`).fontSize(11).fontColor($r('app.color.text_secondary')).layoutWeight(1)
+          } else { Blank() }
           Button(this.alphabetical ? '按名称排序' : '按话题数排序', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
             .fontSize(12).height(36).padding({ left: 12, right: 4 }).fontColor($r('app.color.accent')).backgroundColor(Color.Transparent)
-            .id('directory_tag_sort').onClick((): void => { this.alphabetical = !this.alphabetical; void this.load(true); })
+            .id('directory_tag_sort').onClick((): void => { this.changeTagOrder(); })
         }.width('100%').padding({ left: 18, right: 18 })
       }
       Divider().color($r('app.color.divider'))
@@ -323,7 +345,7 @@ export struct CategoriesPage {
             Column() {
               if (this.error) {
                 ForumErrorView({ message: this.error, needsVerification: this.needsVerification,
-                  onRetry: (): void => { void this.load(true); }, onVerify: this.onVerify })
+                  onRetry: (): void => { void this.load(this.lastLoadReset); }, onVerify: this.onVerify })
               } else if (this.loading) { LoadingProgress().width(30).height(30).margin(20) }
               else if (this.empty) {
                 Text(this.query.trim() ? '没有匹配的内容，试试其他关键词' : '当前没有可浏览的内容')
@@ -338,7 +360,7 @@ export struct CategoriesPage {
           .divider({ strokeWidth: 0.5, color: $r('app.color.divider'), startMargin: 18, endMargin: 18 })
           .scrollBar(BarState.Off).onWillScroll((offset: number, state: ScrollState, source: ScrollSource): ScrollResult => {
             this.onReadScroll(offset, state, source); return { offsetRemain: offset };
-          }).onReachEnd((): void => { void this.load(false); })
+          }).onReachEnd((): void => { if (!this.error) { void this.load(false); } })
       }.layoutWeight(1).onRefreshing((): void => { this.refreshing = true; void this.load(true); })
     }.width('100%').height('100%').backgroundColor($r('app.color.surface')).padding({ top: this.topInset })
       .onAppear((): void => { this.visible = true; if (this.active && this.reloadOnShow) { void this.load(true); } })

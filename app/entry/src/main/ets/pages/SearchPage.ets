@@ -94,12 +94,13 @@ export struct SearchPage {
     if (ownerId !== this.historyOwnerId || this.topicScopeId !== this.historyScopeId) {
       this.clearResults(); this.query = ''; this.submittedQuery = ''; this.orderIndex = 0;
       this.titleOnly = false; this.categoryId = 0; this.categoryName = ''; this.tagsText = ''; this.author = '';
-      this.filtersOpen = false; this.categories = []; this.resumeSearch = false;
+      this.filtersOpen = false; this.categories = []; this.categoriesError = ''; this.filterError = '';
+      this.draftCategoryId = 0; this.draftCategoryName = ''; this.draftTags = ''; this.draftAuthor = ''; this.draftTitleOnly = false;
       this.history = []; this.historyOwnerId = -1; this.historyRevision++;
       if (this.topicScopeId !== this.historyScopeId) { this.historyStore = undefined; }
       void this.loadHistory();
     } else {
-      const retry: boolean = this.busy;
+      const retry: boolean = this.initialSearchPending();
       this.busy = false;
       if (retry && this.active && this.visible) { void this.search(true); }
     }
@@ -107,14 +108,26 @@ export struct SearchPage {
   @Monitor('active')
   activeChanged(): void {
     if (!this.active) {
-      this.resumeSearch = this.resumeSearch || this.busy; this.request?.cancel(); this.request = undefined; this.busy = false;
+      this.resumeSearch = this.resumeSearch || this.initialSearchPending(); this.request?.cancel(); this.request = undefined; this.busy = false;
       this.categoryRequest?.cancel(); this.categoriesLoading = false; this.filtersOpen = false;
-    } else if (this.visible) {
-      void this.loadHistory();
-      if (this.resumeSearch) { this.resumeSearch = false; void this.search(true); }
-    }
+    } else if (this.visible) { this.resumeVisibleSearch(); }
   }
+  private resumeVisibleSearch(): void {
+    // Check the previous scope before loadHistory adopts the new account.
+    if (this.historyOwnerId !== (forumSession.user?.id ?? 0) || this.historyScopeId !== this.topicScopeId) {
+      this.reload();
+      return;
+    }
+    void this.loadHistory();
+    if (this.resumeSearch) { this.resumeSearch = false; void this.search(true); }
+  }
+  private initialSearchPending(): boolean {
+    // When leaving mid-pagination, keep completed pages and their native scroll position.
+    return this.busy && !this.items.length && !this.postMatches.length;
+  }
+
   private clearResults(): void {
+    this.page = 1; this.submittedQuery = ''; this.submittedOrderIndex = 0; this.resumeSearch = false;
     this.request?.cancel(); this.request = undefined; this.items = []; this.excerpts = new Map<number, string>();
     this.postNumbers = new Map<number, number>(); this.postMatches = []; this.hasMore = false; this.searched = false; this.busy = false;
     this.error = ''; this.needsVerification = false;
@@ -181,7 +194,13 @@ export struct SearchPage {
       if (this.currentHistory(store, ownerId, revision)) { this.historyError = '最近搜索暂时无法更新，请重试'; }
     }
   }
-  private reuseHistory(entry: ForumSearchHistoryEntry): void {
+  private reuseHistory(selected: ForumSearchHistoryEntry): void {
+    if (!this.visible || !this.active || this.historyOwnerId !== (forumSession.user?.id ?? 0) ||
+      this.historyScopeId !== this.topicScopeId) { return; }
+    const id: string = forumSearchHistoryId(selected);
+    const entry: ForumSearchHistoryEntry | undefined = this.history.find((row: ForumSearchHistoryEntry): boolean =>
+      forumSearchHistoryId(row) === id);
+    if (!entry) { return; }
     this.query = entry.query; this.titleOnly = entry.titleOnly; this.categoryId = entry.categoryId;
     this.categoryName = entry.categoryName; this.tagsText = entry.tags; this.author = entry.author; this.orderIndex = entry.orderIndex;
     void this.search(true);
@@ -207,6 +226,8 @@ export struct SearchPage {
     } finally { if (this.categoryRequest === request) { this.categoriesLoading = false; } }
   }
   private applyFilters(): void {
+    if (!this.visible || !this.active || !this.filtersOpen || this.historyOwnerId !== (forumSession.user?.id ?? 0) ||
+      this.historyScopeId !== this.topicScopeId) { return; }
     const criteria: ForumSearchCriteria = { query: this.query, titleOnly: this.draftTitleOnly,
       categoryId: this.draftCategoryId, categoryName: this.draftCategoryName, tags: this.draftTags, author: this.draftAuthor };
     const result: ForumSearchQuery = buildForumSearchQuery(criteria, this.topicScopeId);
@@ -215,7 +236,7 @@ export struct SearchPage {
     }
     this.titleOnly = this.draftTitleOnly; this.categoryId = this.draftCategoryId; this.categoryName = this.draftCategoryName;
     this.tagsText = this.draftTags; this.author = this.draftAuthor; this.filtersOpen = false;
-    if (!result.error) { void this.search(true); }
+    if (!result.error) { void this.search(true); } else { this.clearResults(); }
   }
   private resetFilters(): void {
     this.titleOnly = false; this.categoryId = 0; this.categoryName = ''; this.tagsText = ''; this.author = '';
@@ -231,6 +252,7 @@ export struct SearchPage {
 
   @Computed
   get resultSummary(): string {
+    if (this.error && !this.items.length && !this.postMatches.length) { return ''; }
     return this.busy ? '正在搜索…' : this.topicScopeId > 0 ? `${this.postMatches.length} 个匹配` : `${this.items.length} 个话题`;
   }
 
@@ -253,7 +275,7 @@ export struct SearchPage {
   private async search(reset: boolean): Promise<void> {
     if (!this.active || !this.visible || (this.busy && !reset)) { return; }
     const compiled: ForumSearchQuery = reset ? buildForumSearchQuery(this.criteria(), this.topicScopeId) : { query: this.submittedQuery, error: '' };
-    if (compiled.error || !compiled.query) { this.error = compiled.error; return; }
+    if (compiled.error || !compiled.query) { this.clearResults(); this.error = compiled.error; return; }
     // A sort, resumed request or filter reset is not an explicit open action.
     if (reset && this.topicScopeId === 0 && parseTopicLink(compiled.query) !== undefined) {
       this.resumeSearch = false; this.clearResults(); return;
@@ -397,10 +419,8 @@ export struct SearchPage {
             .fontColor($r('app.color.text_primary')).placeholderColor($r('app.color.text_secondary'))
             .textFont({ size: 16 }).borderRadius(16).layoutWeight(1)
             .onChange((value: string): void => {
+              if (value.trim() !== this.query.trim()) { this.clearResults(); }
               this.query = value;
-              if (!value.trim() || (this.topicScopeId === 0 && this.filterCount === 0 && parseTopicLink(value) !== undefined)) {
-                this.resumeSearch = false; this.clearResults();
-              }
             })
             .onSubmit((): void => { this.submitSearch(); }).id('forum_search')
           Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
@@ -437,7 +457,7 @@ export struct SearchPage {
         }
       }.width('100%').padding({ top: this.topInset, left: 18, right: 18, bottom: 8 })
       Divider().color($r('app.color.divider'))
-      if (this.filterCount > 0 && (this.searched || this.busy)) {
+      if (this.filterCount > 0 && (this.searched || this.busy) && this.resultSummary) {
         Text(this.resultSummary)
           .fontSize(12).fontColor($r('app.color.text_secondary')).width('100%')
           .padding({ left: 18, right: 18, top: 12, bottom: 8 }).id('search_filtered_summary')
@@ -512,11 +532,11 @@ export struct SearchPage {
         backgroundColor: $r('app.color.surface'), keyboardAvoidMode: SheetKeyboardAvoidMode.RESIZE_ONLY })
       .onAppear((): void => {
         this.visible = true;
-        if (this.active) {
-          void this.loadHistory();
-          if (this.resumeSearch) { this.resumeSearch = false; void this.search(true); }
-        }
+        if (this.active) { this.resumeVisibleSearch(); }
       })
-      .onDisAppear((): void => { this.visible = false; this.resumeSearch = this.resumeSearch || this.busy; this.request?.cancel(); this.request = undefined; this.busy = false; this.categoryRequest?.cancel(); })
+      .onDisAppear((): void => {
+        this.visible = false; this.resumeSearch = this.resumeSearch || this.initialSearchPending();
+        this.request?.cancel(); this.request = undefined; this.busy = false; this.categoryRequest?.cancel();
+      })
   }
 }

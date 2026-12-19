@@ -508,6 +508,7 @@ struct Index {
     } else if (name === 'search-topic') {
       NavDestination() {
         SearchPage({ topicScopeId: (param as ForumRoute).topicId, appearance: this.appearance,
+          reloadSignal: forumSession.revision,
           topInset: 0, bottomInset: this.bottomInset,
           onOpenTopic: (id: number, postNumber: number): void => { this.openTopic(id, postNumber); },
           onVerify: (): void => { this.openBrowser(); } })
@@ -578,7 +579,7 @@ struct Index {
           }.height('100%')
             .tabBar(new BottomTabBarStyle({ normal: new SymbolGlyphModifier($r('sys.symbol.message')) }, '话题'))
           TabContent() {
-            CategoriesPage({ reloadSignal: this.dataVersion + forumSession.revision,
+            CategoriesPage({ reloadSignal: this.dataVersion + forumSession.revision, ownerId: forumSession.user?.id ?? 0,
               topInset: this.topInset, bottomInset: this.bottomInset,
               appearance: this.appearance,
               active: this.currentIndex === 1 && this.mainPageVisible && !this.showBrowser && this.paths.size() === 0,

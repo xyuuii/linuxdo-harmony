@@ -23,7 +23,7 @@ const models = load('models/ForumModels.ets');
 const wire = load('services/ForumWire.ets', models);
 const policy = load('services/SearchPolicy.ets');
 const { ForumSearchHistoryStore } = load('services/SearchHistoryStore.ets', policy);
-const { ForumApi, ForumErrorKind } = load('services/ForumApi.ets', { ...models, ...wire });
+const { ForumApi, ForumApiError, ForumErrorKind } = load('services/ForumApi.ets', { ...models, ...wire });
 const entry = (query, changes = {}) => ({ query, titleOnly: false, categoryId: 0, categoryName: '', tags: '', author: '', orderIndex: 0, ...changes });
 const deferred = () => {
   let resolve, reject;
@@ -231,12 +231,16 @@ function searchScreen() {
   const raw = readFileSync(new URL('../app/entry/src/main/ets/pages/SearchPage.ets', import.meta.url), 'utf8');
   const body = raw.slice(raw.indexOf('  @Param appearance:'), raw.indexOf('  @Builder\n  filtersSheet'))
     .replace(/@(Param|Local|Event) /g, '').replace(/@(Computed|Monitor\([^\n]*\))\s*/g, '');
-  const compiled = ts.transpileModule('export class Screen {\n' + body + '\n}', {
+  const input = raw.slice(raw.indexOf('Search({ value: this.query')).match(
+    /\.onChange\(\(value: string\): void => \{([\s\S]*?)\}\)\s*\.onSubmit\(\(\): void => \{ this\.submitSearch\(\);/);
+  assert.ok(input, 'Use the actual query input handler.');
+  const code = input[1];
+  const compiled = ts.transpileModule('export class Screen {\n' + body + '\ntypeQuery(value:string):void {'+code+'}\n}', {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
   }).outputText;
   const calls = [], remembered = [], opened = [];
   const session = { user: { id: 7 } };
-  const bindings = { ...policy, ...models, ...load('services/TopicLink.ets'), forumSession: session,
+  const bindings = { ForumApiError, ForumErrorKind, plainText: value => value, ...policy, ...models, ...load('services/TopicLink.ets'), forumSession: session,
     Scroller: class { scrollEdge() {} }, loadAppearanceSettings: () => ({}), Edge: { Top: 0 },
     RequestCancellation: load('services/ForumApi.ets', { ...models, ...wire }).RequestCancellation,
     forumApi: { async search(q) { calls.push(q); return { items: [], excerpts: new Map(), hasMore: false }; } } };
@@ -245,7 +249,7 @@ function searchScreen() {
   const page = new exports.Screen();
   Object.assign(page, { visible: true, historyOwnerId: 7, historyScopeId: 0, onOpenTopic: (...args) => opened.push(args),
     historyStore: { async remember(id, item) { remembered.push(item); return [item]; } } });
-  return { page, calls, remembered, opened };
+  return { page, calls, remembered, opened, session,api:bindings.forumApi };
 }
 
 test('implicit search paths never send, save or navigate an unfiltered direct topic link', async () => {
@@ -297,4 +301,147 @@ test('history labels distinguish sort variants without duplicating default filte
   assert.equal(page.historySummary(entry('断点续读')), '');
   assert.equal(page.historySummary(entry('断点续读', { orderIndex: 1 })), '最新帖子');
   assert.equal(page.historySummary(entry('断点续读', { orderIndex: 2, tags: '阅读' })), '赞最多 · #阅读');
+});
+
+const resultFor = id => ({items:[{topic:{id}}],excerpts:new Map(),postNumbers:new Map([[id,7]]),hasMore:true});
+const finishCatalog = () => new Promise(resolve=>setImmediate(resolve));
+
+test('catalog: changing the keyword rejects a late result without submitting the draft text',async()=>{
+  const {page,api,calls,remembered}=searchScreen();
+  const gate=deferred();
+  api.search=(...args)=>{calls.push(args);return gate.promise;};
+  page.query='甲';const request=page.search(true);
+  page.typeQuery('乙');
+  gate.resolve(resultFor(1));await request;
+  assert.equal(page.items.length,0);
+  assert.equal(page.searched,false);
+  assert.equal(page.busy,false);
+  assert.equal(calls.length,1);
+  assert.equal(remembered.length,0);
+});
+
+test('catalog: removing the last filter in the sheet clears the result and continuation cursor',async()=>{
+  const {page,api}=searchScreen();
+  api.search=async()=>resultFor(1);
+  page.categoryId=12; page.categoryName='开发'; await page.search(true);
+  page.filtersOpen=true; page.draftCategoryId=0; page.draftCategoryName='';
+  page.applyFilters();
+  assert.equal(page.items.length,0);
+  assert.equal(page.hasMore,false);
+  assert.equal(page.submittedQuery,'');
+  assert.equal(page.searched,false);
+});
+
+test('catalog: a covered pagination read cannot rewind a completed search or duplicate its history',async()=>{
+  const {page,api,remembered}=searchScreen();
+  const calls=[],gate=deferred();
+  let tops=0;
+  page.listScroller.scrollEdge=()=>tops++;
+  api.search=async(q,n,order,token)=>{calls.push({q,n,order,token});return n===3?gate.promise:resultFor(n);};
+  page.query='进度';page.tagsText='鸿蒙';page.orderIndex=2;
+  await page.search(true);await page.search(false);
+  const old=page.search(false);
+  page.active=false;page.activeChanged();page.active=true;page.activeChanged();
+  gate.resolve(resultFor(3));await old;await finishCatalog();
+  assert.equal(calls.length,3);
+  assert.equal(calls[2].token.isCancelled,true);
+  assert.deepEqual(page.items.map(v=>v.topic.id),[1,2]);
+  assert.equal(page.page,2);
+  assert.equal(tops,1);
+  assert.equal(remembered.length,1);
+});
+
+test('catalog: a stale history row never launches a previous account query in a new account',async()=>{
+  const {page,session,calls,remembered}=searchScreen();
+  const old=entry('旧范围',{categoryId:42,categoryName:'旧分区',tags:'旧标签'});
+  page.history=[old];
+  session.user={id:9};page.historyStore.read=async()=>[];
+  page.reload();await finishCatalog();
+  page.reuseHistory(old);await finishCatalog();
+  assert.equal(calls.length,0);
+  assert.equal(remembered.length,0);
+  assert.equal(page.query,'');
+  assert.equal(page.categoryId,0);
+});
+
+test('catalog: topic-scoped search receives the session reload signal and clears pending filter edits',async()=>{
+  const {page,session}=searchScreen();
+  page.topicScopeId=11;page.historyScopeId=11;
+  page.historyStore.read=async()=>[];
+  Object.assign(page,{query:'旧搜索',items:[{topic:{id:11}}],filtersOpen:true,draftCategoryId:12,
+    draftCategoryName:'旧分类',draftTags:'私有',draftAuthor:'old',draftTitleOnly:true});
+  session.user={id:9};
+  const index=readFileSync(new URL('../app/entry/src/main/ets/pages/Index.ets',import.meta.url),'utf8');
+  const route=index.slice(index.indexOf("name === 'search-topic'"),index.indexOf("name === 'drafts'"));
+  if (/reloadSignal: [^,\n]*forumSession\.revision/.test(route)) page.reload();
+  await finishCatalog();
+  assert.deepEqual([page.query,page.items.length,page.filtersOpen,page.draftCategoryId,page.draftCategoryName,page.draftTags,page.draftAuthor,page.draftTitleOnly],['',0,false,0,'','','',false]);
+});
+
+test('catalog: quick category, tag and sort changes keep only the latest result and matching retry',async()=>{
+  const {page,api,remembered}=searchScreen();
+  const gates=[deferred(),deferred(),deferred()],calls=[];
+  api.search=(q,n,order,t)=>{calls.push({q,n,order,t});return gates[calls.length-1]?.promise ?? Promise.resolve(resultFor(4));};
+  page.query='进度';
+  page.categoryId=11;const first=page.search(true);
+  page.categoryId=12;page.tagsText='鸿蒙';const second=page.search(true);
+  page.orderIndex=2;const last=page.search(true);
+  gates[2].reject(new Error('offline'));await last;
+  gates[1].resolve(resultFor(2));gates[0].resolve(resultFor(1));await Promise.all([first,second]);
+  assert.deepEqual(page.items,[]);assert.ok(page.error);
+  assert.ok(calls[0].t.isCancelled && calls[1].t.isCancelled);
+  assert.equal(remembered.length,0);
+  await page.search(true);
+  assert.deepEqual(page.items.map(v=>v.topic.id),[4]);
+  assert.equal(calls[3].q,'进度 category:12 tags:鸿蒙');
+  assert.equal(calls[3].order,models.searchOrders[2].value);
+  assert.equal(remembered.length,1);
+  assert.equal(remembered[0].categoryId,12);
+  assert.equal(remembered[0].orderIndex,2);
+});
+
+test('catalog: activation cannot resume old criteria while the owner-change monitor is pending',async()=>{
+  for (const busy of [false,true]) {
+    const {page,api,session,calls}=searchScreen();
+    const gate=deferred();
+    page.historyStore.read=async()=>[];
+    page.query='仅用于甲账号的条件'; page.categoryId=15;
+    api.search=(...args)=>{calls.push(args);return busy?gate.promise:Promise.resolve(resultFor(1));};
+    const old=page.search(true); if(!busy) await old;
+    page.active=false;page.activeChanged();
+    session.user={id:8};
+    page.active=true;page.activeChanged();page.reload();
+    gate.resolve(resultFor(2));await old;await finishCatalog();
+    assert.equal(page.query,'');
+    assert.equal(page.categoryId,0);
+    assert.deepEqual(page.items,[]);
+    assert.equal(calls.length,1);
+  }
+});
+
+test('catalog: a failed first search has no invented zero count, while a genuine empty response does',async()=>{
+  const {page,api}=searchScreen();
+  page.query='关键词';
+  api.search=async()=>{throw new Error('offline');};
+  await page.search(true);
+  assert.equal(page.resultSummary,'');
+  api.search=async()=>({items:[],excerpts:new Map(),hasMore:false});
+  await page.search(true);
+  assert.equal(page.resultSummary,'0 个话题');
+});
+
+test('catalog: an interrupted first search resumes once with the same scope and sort',async()=>{
+  const {page,api,remembered}=searchScreen();
+  const gate=deferred(),calls=[];
+  page.query='主题';page.categoryId=12;page.tagsText='鸿蒙';page.orderIndex=2;
+  api.search=async(q,n,order,t)=>{calls.push({q,n,order,t});return calls.length===1?gate.promise:resultFor(7);};
+  const old=page.search(true);
+  page.active=false;page.activeChanged();page.active=true;page.activeChanged();
+  gate.resolve(resultFor(1));await old;await finishCatalog();
+  assert.equal(calls.length,2);
+  assert.equal(calls[0].t.isCancelled,true);
+  assert.equal(calls[1].q,'主题 category:12 tags:鸿蒙');
+  assert.equal(calls[1].order,models.searchOrders[2].value);
+  assert.deepEqual(page.items.map(v=>v.topic.id),[7]);
+  assert.equal(remembered.length,1);
 });

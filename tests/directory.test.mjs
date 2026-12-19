@@ -102,3 +102,88 @@ test('cancelled tag reads reject cached results and group query stays inside the
   api.get = async () => JSON.stringify({ error: 'not a directory' });
   await assert.rejects(api.fetchDirectoryBadges(), error => error.kind === ForumErrorKind.InvalidResponse);
 });
+
+function catalogDirectory() {
+  const raw=readFileSync(new URL('../app/entry/src/main/ets/pages/CategoriesPage.ets',import.meta.url),'utf8');
+  const body=raw.slice(raw.indexOf('export struct CategoriesPage'),raw.indexOf('  @Builder\n'))
+    .replace('export struct CategoriesPage','export class Directory')
+    .replace(/@(Param|Local|Event) /g,'').replace(/@(Computed|Monitor\([^\n]*\))\s*/g,'');
+  const sort=raw.match(/\.id\('directory_tag_sort'\)\.onClick\(\(\): void => \{ ([^\n]*) \}\)/)[1];
+  const retry=raw.match(/onRetry: \(\): void => \{ ([^\n]+) \}, onVerify:/)[1];
+  const code=body+'\nsort():void {'+sort+'}\nretry():void {'+retry+'}\n}';
+  const compiled=ts.transpileModule(code,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
+  const calls=[],timers=new Map();let tick=0;
+  const bindings={...directory,RequestCancellation,ForumApiError:apiModule.ForumApiError,ForumErrorKind,
+    Scroller:class{scrollEdge(){}},Edge:{Top:0},loadAppearanceSettings:()=>({}),
+    setTimeout:cb=>{timers.set(++tick,cb);return tick;},clearTimeout:id=>timers.delete(id),
+    forumApi:{async fetchCategories(){return [];},fetchDirectoryTags:(query,page,token,alpha)=>new Promise((resolve,reject)=>{
+      calls.push({query,page,token,alpha,resolve,reject});
+    })}};
+  const exports={};
+  new Function('exports',...Object.keys(bindings),compiled)(exports,...Object.values(bindings));
+  const page=new exports.Directory();
+  Object.assign(page,{visible:true,section:directory.DirectorySection.Tags,ownerId:7});
+  page.reload();
+  return {page,calls,fire(){for(const [id,cb] of timers){timers.delete(id);cb();}}};
+}
+async function resolveTags(call,names,hasMore=true) {
+  call.resolve({items:names.map(name=>({name})),total:names.length,hasMore});
+  await new Promise(resolve=>setImmediate(resolve));
+}
+
+test('catalog: a failed tag sort cannot show previous rows or a previous total under the new ordering',async()=>{
+  const {page,calls}=catalogDirectory();await resolveTags(calls[0],['Zulu','Alpha']);
+  page.sort();calls[1].reject(new Error('offline'));await new Promise(r=>setImmediate(r));
+  assert.equal(page.alphabetical,true);assert.ok(page.error);
+  assert.deepEqual(page.tags,[]);assert.equal(page.total,0);assert.equal(page.hasMore,false);
+  page.retry();assert.equal(calls[2].alpha,true);
+  await resolveTags(calls[2],['Alpha','Zulu']);
+  assert.deepEqual(page.tags.map(t=>t.name),['Alpha','Zulu']);
+});
+
+test('catalog: sorting during tag input consumes the pending debounce exactly once',async()=>{
+  const {page,calls,fire}=catalogDirectory();await resolveTags(calls[0],['Alpha']);
+  page.searchChanged('鸿蒙');page.sort();fire();
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].query,'鸿蒙');assert.equal(calls[1].alpha,true);
+  assert.equal(calls[1].token.isCancelled,false);
+});
+
+test('catalog: clearing a remote query by switching sections cannot expose stale filtered tags on failure',async()=>{
+  const {page,calls,fire}=catalogDirectory();await resolveTags(calls[0],['Alpha']);
+  page.searchChanged('Alpha');fire();await resolveTags(calls[1],['Alpha'],false);
+  page.chooseSection(directory.DirectorySection.Categories);
+  page.chooseSection(directory.DirectorySection.Tags);
+  calls[2].reject(new Error('offline'));await new Promise(r=>setImmediate(r));
+  assert.equal(page.query,'');
+  assert.deepEqual(page.tags,[]);assert.equal(page.total,0);
+});
+
+test('catalog: a directory owner change clears the old term before querying the new account',async()=>{
+  const {page,calls,fire}=catalogDirectory();await resolveTags(calls[0],['Alpha']);
+  page.searchVisible=true;page.searchChanged('只有甲知道的标签');fire();
+  page.ownerId=8;page.reload();
+  assert.equal(calls.at(-1).query,'');
+  assert.equal(page.query,'');
+  await resolveTags(calls[1],['甲']);
+  assert.deepEqual(page.tags,[]);
+});
+
+test('catalog: interrupted directory pagination preserves the previous pages and does not reload on return',async()=>{
+  const {page,calls}=catalogDirectory();await resolveTags(calls[0],['A']);
+  void page.load(false);await resolveTags(calls[1],['B']);
+  void page.load(false);
+  page.active=false;page.activeChanged();page.active=true;page.activeChanged();
+  await resolveTags(calls[2],['C']);
+  assert.equal(calls.length,3);
+  assert.deepEqual(page.tags.map(t=>t.name),['A','B']);
+  void page.load(false);assert.equal(calls[3].page,2);
+});
+
+test('catalog: an explicit retry of a failed tag continuation requests the same page',async()=>{
+  const {page,calls}=catalogDirectory();await resolveTags(calls[0],['A']);
+  void page.load(false);calls[1].reject(new Error('offline'));await new Promise(r=>setImmediate(r));
+  page.retry();assert.equal(calls[2].page,1);
+  await resolveTags(calls[2],['B'],false);
+  assert.deepEqual(page.tags.map(t=>t.name),['A','B']);
+});
