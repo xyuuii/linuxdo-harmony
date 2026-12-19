@@ -109,3 +109,17 @@ test('a delayed getAll response cannot repopulate old private draft rows after l
   release({ draft_7_100_0_0: 'Private late response' }); await loading;
   assert.deepEqual(state.page.entries, []); assert.equal(state.page.store, undefined);
 });
+
+test('recovery: attachment-only reply is discoverable in process without storing a picker URI', async () => {
+  const key = 'draft_7_100_7_0';
+  const store = storeOf({ [key]: '' });
+  repository.localDraftAttachments.set(key, [{ id: 'photo', uri: 'mock://private', name: 'mock.png', size: 4, mime: 'image/png' }]);
+  try {
+    assert.deepEqual(await repository.listLocalDrafts(store, 8), []);
+    const entries = await repository.listLocalDrafts(store, 7);
+    assert.equal(entries.length, 1);
+    assert.match(entries[0].excerpt, /1 个附件/);
+    assert.equal(JSON.stringify(entries).includes('mock://'), false);
+  } finally { repository.localDraftAttachments.delete(key); }
+  assert.deepEqual(await repository.listLocalDrafts(store, 7), []);
+});

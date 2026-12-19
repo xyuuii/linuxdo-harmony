@@ -21,6 +21,22 @@ export interface LocalDraftAttachment { id: string; uri: string; name: string; m
 // Selection URIs remain process-local, as before. Deleting a draft also clears
 // its in-memory selections; no URI is persisted as a promise of future access.
 export const localDraftAttachments: Map<string, LocalDraftAttachment[]> = new Map<string, LocalDraftAttachment[]>();
+// A late autosave must never run after a newer save, discard or publication receipt.
+const draftWrites: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+
+export async function writeLocalDraft(key: string, operation: () => Promise<void>): Promise<void> {
+  const prior: Promise<void> | undefined = draftWrites.get(key);
+  const next: Promise<void> = prior === undefined ? operation() : prior.catch((): void => {}).then(operation);
+  draftWrites.set(key, next);
+  try { await next; }
+  finally { if (draftWrites.get(key) === next) { draftWrites.delete(key); } }
+}
+
+export async function waitForDraftWrite(key: string): Promise<void> {
+  const pending: Promise<void> | undefined = draftWrites.get(key);
+  if (pending !== undefined) { await pending.catch((): void => {}); }
+}
+
 interface LocalDraftMetadata { version: number; topicTitle: string; updatedAt: number; }
 interface StoredTopicDraft { version: number; title: string; categoryId: number; tags: string; raw: string; }
 
@@ -58,12 +74,18 @@ function draftMetadata(value: preferences.ValueType | undefined): LocalDraftMeta
 
 export async function listLocalDrafts(store: preferences.Preferences, ownerId: number): Promise<LocalDraftEntry[]> {
   if (!Number.isSafeInteger(ownerId) || ownerId <= 0) { return []; }
+  const pending: Promise<void>[] = [];
+  draftWrites.forEach((_write: Promise<void>, key: string): void => {
+    if (parseDraftTarget(key, ownerId) !== undefined) { pending.push(waitForDraftWrite(key)); }
+  });
+  if (pending.length > 0) { await Promise.all(pending); }
   const snapshot: Record<string, preferences.ValueType> = await store.getAll() as Record<string, preferences.ValueType>;
   const entries: LocalDraftEntry[] = [];
   Object.keys(snapshot).forEach((key: string): void => {
     const target: DraftTarget | undefined = parseDraftTarget(key, ownerId);
     const stored: preferences.ValueType = snapshot[key];
-    if (target === undefined || typeof stored !== 'string' || !stored.trim()) { return; }
+    const count: number = localDraftAttachments.get(key)?.length ?? 0;
+    if (target === undefined || typeof stored !== 'string' || (!stored.trim() && count === 0)) { return; }
     const metadata: LocalDraftMetadata | undefined = draftMetadata(snapshot[draftMetadataKey(key)]);
     let title: string = metadata?.topicTitle || `话题 #${target.topicId}`;
     let context: string = target.postId > 0 ? `编辑第 ${target.replyTo} 楼` : target.replyTo > 0 ? `回复第 ${target.replyTo} 楼` : '回复话题';
@@ -76,11 +98,12 @@ export async function listLocalDrafts(store: preferences.Preferences, ownerId: n
         if (draft === null || draft.version !== 1 || typeof draft.title !== 'string' || typeof draft.raw !== 'string' ||
           typeof draft.tags !== 'string' || !Number.isSafeInteger(draft.categoryId) || draft.categoryId < 0) { throw new Error('Invalid draft'); }
         if (!draft.title.trim() && !draft.raw.trim() && !draft.tags.trim() && draft.categoryId === 0 &&
-          (localDraftAttachments.get(key)?.length || 0) === 0) { return; }
+          count === 0) { return; }
         title = draft.title.trim() || '未命名话题'; raw = draft.raw;
         if (draft.categoryId > 0) { context += ` · 分类 #${draft.categoryId}`; }
       } catch { title = '无法读取的草稿'; raw = '草稿格式异常，原始数据已保留。'; readable = false; }
     }
+    if (!raw.trim() && count > 0) { raw = `${count} 个附件`; }
     entries.push({ target: target, title: title, context: context, excerpt: raw.replace(/\s+/g, ' ').trim().slice(0, 180),
       updatedAt: metadata?.updatedAt || 0, readable: readable });
   });
@@ -92,8 +115,11 @@ export async function removeLocalDraft(store: preferences.Preferences, target: D
   const parsed: DraftTarget | undefined = parseDraftTarget(target.key, ownerId);
   if (parsed === undefined || target.ownerId !== ownerId || parsed.topicId !== target.topicId || parsed.replyTo !== target.replyTo ||
     parsed.postId !== target.postId || parsed.creatingTopic !== target.creatingTopic) { throw new Error('草稿不属于当前账号'); }
-  await store.delete(target.key);
-  try { await store.delete(draftMetadataKey(target.key)); } catch {}
-  await store.flush();
-  localDraftAttachments.delete(target.key);
+  const key: string = target.key;
+  await writeLocalDraft(key, async (): Promise<void> => {
+    await store.delete(key);
+    try { await store.delete(draftMetadataKey(key)); } catch {}
+    await store.flush();
+    localDraftAttachments.delete(key);
+  });
 }

@@ -94,12 +94,17 @@ function runtime({ delayedGet = false, creatingTopic = false, savedDraft } = {})
       },
       fetchPosts: forbidden, fetchPostRaw: forbidden, updatePost: forbidden, uploadFile: forbidden
   };
+  const repo = load(source('services/DraftRepository').replace(/^import .*;\n/gm, ''));
+  const selections = repo.localDraftAttachments;
+  const io = { open: forbidden };
+  const photos = { PhotoSelectOptions: class {}, PhotoViewMIMETypes: { IMAGE_TYPE: 1 }, PhotoViewPicker: forbidden };
   const { ComposerPage } = load(plainComposer, {
-    forumSession: session, loadAppearanceSettings: () => ({}), ...cancellation, ...draftRepository, localDraftAttachments: new Map(),
+    forumSession: session, loadAppearanceSettings: () => ({}), ...cancellation, ...repo,
+    uploadedFileMarkdown: load(source('models/ForumModels')).uploadedFileMarkdown,
     forumApi: api, $r: name => name,
     preferences: { async getPreferences() { return store; } },
-    fileIo: { open: forbidden }, picker: { DocumentViewPicker: forbidden },
-    photoAccessHelper: { PhotoViewPicker: forbidden },
+    fileIo: io, picker: { DocumentViewPicker: forbidden },
+    photoAccessHelper: photos,
     setTimeout(callback, delay) { const id = ++timerId; timers.set(id, { callback, delay }); return id; },
     clearTimeout(id) { timers.delete(id); }
   });
@@ -119,6 +124,7 @@ function runtime({ delayedGet = false, creatingTopic = false, savedDraft } = {})
     page.presentationHidden();
   };
   return { page, session, key, replyKey, saved, puts, gets, dialogs, done, submitted, created, toasts,
+    photos, io, selections, store,
     writes, timers, getEntered, permissions, categoryReads, api,
     releaseGet: value => releaseGet(value) };
 }
@@ -523,4 +529,234 @@ test('supplementary draft-list metadata failure cannot prevent the actual draft 
   state.page.changeDraft('Keep the actual text'); await state.page.saveDraft();
   assert.equal(state.saved.get(state.key), 'Keep the actual text'); assert.equal(flushes, 1);
   assert.equal(state.page.saveMessage, '草稿已保存在本机');
+});
+
+async function openReply() {
+  const state = runtime();
+  state.page.presentationShown();
+  await settle();
+  return state;
+}
+
+function blockedWrite(store, key) {
+  const put = store.put.bind(store);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let first = true;
+  store.put = async (target, value) => {
+    if (target === key && first) { first = false; await gate; }
+    await put(target, value);
+  };
+  return release;
+}
+
+test('recovery: save-and-close keeps unsaved text on a failed flush and permits a retry', async () => {
+  const { page, store, dialogs, done, saved, key } = await openReply();
+  page.changeDraft('unsaved final edit');
+  store.flush = async () => { throw new Error('disk unavailable'); };
+  page.requestClose();
+  dialogs.at(-1).primaryButton.action();
+  await settle();
+  assert.equal(done.length, 0);
+  assert.equal(page.draft, 'unsaved final edit');
+  assert.match(page.error, /保存/);
+  store.flush = async () => {};
+  page.requestClose();
+  dialogs.at(-1).primaryButton.action();
+  await settle();
+  assert.equal(done.length, 1);
+  assert.equal(saved.get(key), 'unsaved final edit');
+});
+
+test('recovery: late autosave cannot recreate a discarded or submitted draft', async () => {
+  for (const action of ['discard', 'submit']) {
+    const { page, saved, store, key, done, dialogs } = await openReply();
+    const release = blockedWrite(store, key);
+    page.changeDraft('older');
+    const pending = page.saveDraft();
+    await settle();
+    if (action === 'discard') { page.requestClose(); dialogs.at(-1).secondaryButton.action(); }
+    const close = action === 'submit' ? page.submit() : Promise.resolve();
+    await settle();
+    release();
+    await Promise.all([pending, close]); await settle();
+    assert.equal(done.length, 1);
+    assert.equal(saved.has(key), false, action);
+    assert.equal(saved.has(draftRepository.draftMetadataKey(key)), false, action);
+  }
+});
+
+test('recovery: a rapid reopen reads the last saved revision, not an earlier in-flight autosave', async () => {
+  const { page, saved, store, key } = await openReply();
+  const release = blockedWrite(store, key);
+  page.changeDraft('older');
+  const pending = page.saveDraft();
+  await settle();
+  page.changeDraft('last before hide');
+  page.presentationHidden();
+  page.presentationShown();
+  await settle();
+  release();
+  await pending;
+  await settle();
+  assert.equal(saved.get(key), 'last before hide');
+  assert.equal(page.draft, 'last before hide');
+});
+
+test('recovery: an old leave dialog cannot discard or close a reopened second account', async () => {
+  const { page, session, dialogs, saved, done } = await openReply();
+  page.requestClose();
+  const stale = dialogs.at(-1);
+  session.user = { id: 8 }; session.revision++;
+  page.accountChanged();
+  const next = 'draft_8_100_0_0';
+  saved.set(next, 'second owner');
+  page.initialized = false;
+  await page.prepare();
+  stale.secondaryButton.action();
+  stale.primaryButton.action();
+  await settle();
+  assert.equal(done.length, 0);
+  assert.equal(saved.get(next), 'second owner');
+  assert.equal(page.draft, 'second owner');
+});
+
+test('recovery: forced sheet teardown during photo upload retains text and rejects the late upload', async () => {
+  const { page, key, saved, api, writes, done, selections } = await openReply();
+  const item = { id: 'a', uri: 'mock://photo', size: 2, name: 'a.png', mime: 'image/png' };
+  page.attachments = [item]; selections.set(key, page.attachments);
+  page.changeDraft('last before upload');
+  let finish;
+  page.attachmentBytes = async () => new ArrayBuffer(2);
+  api.uploadFile = () => new Promise(resolve => { finish = resolve; });
+  const result = page.submit();
+  await settle();
+  page.presentationHidden();
+  finish({ fileName: 'a.png', height: 2, width: 2, shortUrl: 'upload://mock' });
+  await result;
+  await settle();
+  assert.equal(saved.get(key), 'last before upload');
+  assert.equal(selections.get(key).length, 1);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(done, []);
+});
+
+test('recovery: late picker failure cannot overwrite the account change warning', async () => {
+  const { page, session, photos } = await openReply();
+  let fail;
+  photos.PhotoViewPicker = class { select() { return new Promise((_, reject) => { fail = reject; }); } };
+  const pending = page.chooseAttachment(true);
+  session.user = { id: 8 }; session.revision++;
+  page.accountChanged();
+  fail(new Error('previous owner file name'));
+  await pending;
+  assert.match(page.error, /账号已变化/);
+  assert.equal(page.topicTitle, '');
+  assert.equal(page.attachments.length, 0);
+});
+
+test('recovery: double submit and explicit retry after offline failure upload the photo once', async () => {
+  const { page, api, saved, key, done } = await openReply();
+  let uploads = 0, posts = 0;
+  page.attachments = [{ id: 'a', uri: 'mock://photo', name: 'a.png', mime: 'image/png', size: 2 }];
+  page.attachmentBytes = async () => new ArrayBuffer(2);
+  api.uploadFile = async () => { uploads++; return { fileName: 'a.png', width: 2, height: 2, shortUrl: 'upload://mock' }; };
+  api.createPost = async () => { if (++posts === 1) throw new Error('offline'); return { postNumber: 9 }; };
+  await Promise.all([page.submit(), page.submit()]);
+  assert.equal(uploads, 1); assert.equal(posts, 1);
+  assert.match(saved.get(key), /upload:\/\/mock/);
+  assert.equal(page.attachments.length, 0);
+  assert.match(page.error, /offline/);
+  assert.equal(done.length, 0);
+  await page.submit();
+  assert.equal(uploads, 1); assert.equal(posts, 2);
+  assert.equal(done.length, 1);
+  assert.equal(saved.has(key), false);
+});
+
+test('recovery: picker locks dismissal, cancellation is inert and a stale choice cannot enter another sheet', async () => {
+  const { page, photos, io, done, dialogs, writes } = await openReply();
+  let resolve;
+  let opened = 0;
+  io.OpenMode = { READ_ONLY: 1 };
+  io.open = async () => { opened++; return { fd: 4 }; };
+  photos.PhotoViewPicker = class { select() { return new Promise(finish => { resolve = finish; }); } };
+  const cancel = page.chooseAttachment(true);
+  page.requestClose();
+  await page.submit();
+  assert.equal(page.picking, true);
+  assert.deepEqual(done, []); assert.deepEqual(dialogs, []); assert.deepEqual(writes, []);
+  resolve({ photoUris: [] });
+  await cancel;
+  assert.equal(page.picking, false); assert.deepEqual(page.attachments, []);
+  const late = page.chooseAttachment(true);
+  const old = resolve;
+  page.presentationHidden();
+  page.presentationShown();
+  await settle();
+  const current = page.chooseAttachment(true);
+  old({ photoUris: ['mock://private/first.png'] });
+  await late;
+  assert.equal(opened, 0); assert.equal(page.picking, true);
+  resolve({ photoUris: [] });
+  await current;
+  assert.equal(page.picking, false);
+});
+
+test('recovery: photo selection is local through save and reopen and removal does not upload', async () => {
+  const { page, photos, io, saved, key, dialogs, writes } = await openReply();
+  const uri = 'mock://private/reader.png';
+  let closed = 0;
+  photos.PhotoViewPicker = class { async select() { return { photoUris: [uri] }; } };
+  Object.assign(io, { OpenMode: { READ_ONLY: 1 }, open: async () => ({ fd: 7 }), stat: async () => ({ size: 15 }),
+    close: async () => { closed++; } });
+  page.changeDraft('');
+  await page.chooseAttachment(true);
+  assert.equal(page.attachments.length, 1); assert.equal(closed, 1);
+  page.requestClose(); dialogs.at(-1).primaryButton.action();
+  await settle();
+  assert.ok(saved.has(key));
+  assert.equal(JSON.stringify([...saved]).includes(uri), false);
+  page.presentationShown(); await settle();
+  assert.equal(page.attachments[0].uri, uri);
+  page.removeAttachment(page.attachments[0].id);
+  page.presentationHidden(); page.presentationShown(); await settle();
+  assert.deepEqual(page.attachments, []);
+  assert.deepEqual(writes, []);
+});
+
+test('recovery: offline preparation preserves stored text until permission is rechecked', async () => {
+  const { page, api, saved, key, writes } = runtime();
+  const online = api.fetchTopic;
+  api.fetchTopic = async () => { throw new Error('offline'); };
+  page.presentationShown(); await settle();
+  assert.equal(page.permitted, false);
+  assert.equal(page.draftLoaded, false);
+  assert.equal(saved.get(key), 'previously saved draft');
+  await page.submit();
+  api.fetchTopic = online;
+  page.initialized = false;
+  await page.prepare();
+  assert.equal(page.draft, 'previously saved draft');
+  assert.equal(page.permitted, true);
+  assert.deepEqual(writes, []);
+});
+
+test('recovery: discard failure keeps the editor, and stale completion cannot clear a different owner', async () => {
+  const { page, store, session, saved, dialogs, done } = await openReply();
+  const remove = store.delete.bind(store);
+  store.delete = async () => { throw new Error('read only'); };
+  page.requestClose(); dialogs.at(-1).secondaryButton.action(); await settle();
+  assert.equal(done.length, 0); assert.match(page.error, /删除/);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  store.delete = async key => { await gate; await remove(key); };
+  page.requestClose(); dialogs.at(-1).secondaryButton.action(); await settle();
+  session.user = { id: 8 }; session.revision++; page.accountChanged();
+  const key = 'draft_8_100_0_0';
+  saved.set(key, 'owner 8');
+  page.initialized = false; await page.prepare();
+  release(); await settle();
+  assert.equal(page.draft, 'owner 8');
+  assert.equal(saved.get(key), 'owner 8'); assert.deepEqual(done, []);
 });
