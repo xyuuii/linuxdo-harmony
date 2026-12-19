@@ -1540,3 +1540,22 @@ test('unread count accepts only nonnegative safe server numbers and preserves an
   }
   assert.equal(topic({ posts_count: 21, highest_post_number: 33, last_read_post_number: 14 }).unreadPosts, undefined);
 });
+
+test('connection: a native timeout is distinguished from a disconnected network in the user-facing result',async()=>{
+  for (const code of [2300028,2300007]) {
+    const rt=runtime(async()=>{throw {code};});
+    await assert.rejects(rt.api.forumApi.fetchTopic(42,7),error=>
+      error.kind===(code===2300028?rt.api.ForumErrorKind.Timeout:rt.api.ForumErrorKind.Network) &&
+      /超时/.test(error.message)===(code===2300028));
+    assert.equal(rt.nativeCalls.length,1);
+  }
+});
+
+test('connection: numeric retry-after is surfaced without replaying the rate-limited request',async()=>{
+  for(const value of ['60','-3','bad','0']) {
+    const rt=runtime({responseCode:429,header:{'Retry-After':value},cookies:'',result:'{}'});
+    await assert.rejects(rt.api.forumApi.fetchTopic(42,7),error=>
+      error.kind===rt.api.ForumErrorKind.RateLimited && /60 秒/.test(error.message)===(value==='60'));
+    assert.equal(rt.nativeCalls.length,1);
+  }
+});

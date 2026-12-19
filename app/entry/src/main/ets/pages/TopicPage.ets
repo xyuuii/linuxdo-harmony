@@ -5,7 +5,7 @@ import { ReaderGlassSurface } from '../components/ReaderGlassSurface';
 import { MaterialBarHost } from '../components/MaterialBarHost';
 import { BoostBubble } from '../components/BoostBubble';
 import { common } from '@kit.AbilityKit';
-import { window, curves, uiMaterial } from '@kit.ArkUI';
+import { window, curves, uiMaterial, LengthMetrics } from '@kit.ArkUI';
 import { http } from '@kit.NetworkKit';
 import { webview } from '@kit.ArkWeb';
 import { fileIo, picker } from '@kit.CoreFileKit';
@@ -548,6 +548,7 @@ export struct TopicPage {
   @Local refreshing: boolean = false;
   @Local writeBusy: boolean = false;
   @Local error: string = '';
+  @Local detailPlainError: string = '';
   @Local expanded: number[] = [];
   @Local collapsed: number[] = [];
   @Local completedReplies: number[] = [];
@@ -601,6 +602,9 @@ export struct TopicPage {
   private reactionEmojiOwnerId: number = 0;
   private reactionEmojiGeneration: number = -1;
   private detailRequest: RequestCancellation | undefined = undefined;
+  private openingFloor: number = 0;
+  private openingOwner: number = -1;
+  private openingSession: number = -1;
   private writeRequest: RequestCancellation | undefined = undefined;
   private readonly source: TopicRowsSource = new TopicRowsSource();
   private readonly scroller: Scroller = new Scroller();
@@ -825,7 +829,18 @@ export struct TopicPage {
 
   @Monitor('session.revision')
   accountChanged(): void {
+    // The initial session check may finish before the reader's first response.
+    const opening: number = !this.topic && this.openingOwner === (this.session.user?.id ?? 0) &&
+      this.openingSession === forumApi.getSessionGeneration() ? this.openingFloor : 0;
+    // A late same-session confirmation must not replay a failed read (especially 429).
+    // Login, verification and actual account/session changes keep their full reset below.
+    if (opening > 0 && !this.loading && !this.posts.length && this.error && this.error === this.detailPlainError) {
+      void this.pins?.load(this.session.user?.id ?? 0);
+      return;
+    }
     this.failedInitialFloor = 0;
+    this.openingFloor = 0;
+    this.detailPlainError = '';
     this.detailRequest?.cancel();
     this.activeShareDismiss = undefined;
     this.sharingPanelOpen = false;
@@ -872,7 +887,7 @@ export struct TopicPage {
     this.loading = false;
     this.refreshing = false;
     this.rebuild();
-    if (!this.hidden && this.entered) { this.reload(this.pendingNumber || this.failedInitialFloor || this.currentNumber); }
+    if (!this.hidden && this.entered) { this.reload(opening || this.pendingNumber || this.currentNumber); }
   }
 
   private signedIn(): boolean {
@@ -1173,6 +1188,29 @@ export struct TopicPage {
       row.post.postNumber === this.viewportAnchorNumber)) { this.currentNumber = this.viewportAnchorNumber; }
   }
 
+  // The supplemental header changes the height above the current row. Anchor to
+  // the measured row at completion, not the floor originally tapped.
+  private readerAnchor(): RectResult | undefined {
+    if (!this.foreground || !this.readingViewportActive() || this.pendingNumber > 0) { return undefined; }
+    const row: number = this.rows.findIndex((value: TopicTreeRow): boolean => value.post.postNumber === this.currentNumber);
+    if (row < 0) { return undefined; }
+    try {
+      const rect: RectResult = this.scroller.getItemRect(row + 2);
+      if (rect.height > 0 && Number.isFinite(rect.y)) { return rect; }
+    } catch { /* The list can already be detached. */ }
+    return undefined;
+  }
+
+  private preserveReaderAnchor(rect?: RectResult): void {
+    if (!rect || this.pendingNumber > 0 || !this.readingViewportActive()) { return; }
+    const row: number = this.rows.findIndex((value: TopicTreeRow): boolean => value.post.postNumber === this.currentNumber);
+    if (row < 0) { return; }
+    try {
+      this.scroller.scrollToIndex(row + 2, false, ScrollAlign.START,
+        { extraOffset: LengthMetrics.vp(this.readerHeaderHeight - rect.y) });
+    } catch { /* No pending scroll is retained after detachment. */ }
+  }
+
   private async reload(number: number = 1): Promise<void> {
     if (this.hidden) { return; }
     if (this.writeBusy) { this.pendingVisibleReload = number; this.refreshing = false; return; }
@@ -1184,18 +1222,25 @@ export struct TopicPage {
     const owner: number = this.session.user?.id || 0;
     this.loading = true;
     this.error = '';
+    this.detailPlainError = '';
+    this.detailRequest?.cancel();
     const detailRequest: RequestCancellation = new RequestCancellation();
     this.detailRequest = detailRequest;
     let receivedDetail: boolean = false;
+    let readingEarly: boolean = false;
     try {
       if (this.restoreOwnerPin) {
         await this.pins?.load(owner);
         if (request !== this.generation || this.hidden || (this.session.user?.id || 0) !== owner) { return; }
         number = this.pins?.find(owner, this.topicId)?.floor ?? 1;
       }
+      this.openingFloor = number;
+      this.openingOwner = owner;
+      this.openingSession = forumApi.getSessionGeneration();
       const detail: TopicDetail = await forumApi.fetchTopic(this.topicId, number, detailRequest, true);
       if (request !== this.generation || this.hidden || (this.session.user?.id || 0) !== owner) { return; }
       receivedDetail = true;
+      this.openingFloor = 0;
       this.restoreOwnerPin = false;
       this.topic = detail;
       this.topicBookmarkId = detail.topicBookmarkId ?? 0;
@@ -1213,17 +1258,26 @@ export struct TopicPage {
       this.collapsed = [];
       this.completedReplies = [];
       if (detail.postStream.stream.length > 0 && !this.consumed.includes(detail.postStream.stream[0])) {
-        const original: Post[] = await forumApi.fetchPosts(this.topicId, [detail.postStream.stream[0]]);
-        if (request !== this.generation || this.hidden) { return; }
+        // The requested reply can already be read while the first post is still pending.
+        readingEarly = number > 1 && this.posts.some((post: Post): boolean => post.postNumber === number);
+        if (readingEarly) {
+          this.loading = false; this.refreshing = false;
+          this.reveal(number);
+        }
+        const original: Post[] = await forumApi.fetchPosts(this.topicId, [detail.postStream.stream[0]], detailRequest);
+        if (request !== this.generation || this.hidden || detailRequest.isCancelled ||
+          owner !== (this.session.user?.id ?? 0) || this.consumed.includes(detail.postStream.stream[0])) { return; }
+        const anchor: RectResult | undefined = readingEarly ? this.readerAnchor() : undefined;
         this.consumed = this.consumed.concat([detail.postStream.stream[0]]);
         this.mergePosts(original);
+        this.preserveReaderAnchor(anchor);
       }
-      this.reveal(number);
+      if (!readingEarly) { this.reveal(number); }
       if (this.posts.length > 0 && !this.posts.some((post: Post): boolean => post.postNumber === number)) {
         this.error = this.missingFloorMessage(number);
       }
     } catch (error) {
-      if (request === this.generation && !this.hidden && owner === (this.session.user?.id ?? 0)) {
+      if (request === this.generation && !this.hidden && !detailRequest.isCancelled && owner === (this.session.user?.id ?? 0)) {
         if (!receivedDetail && !this.topic && number > 1) { this.failedInitialFloor = number; }
         // A missing numbered floor or a failed supplemental fetch does not revoke the whole topic.
         if (!receivedDetail && error instanceof ForumApiError &&
@@ -1238,12 +1292,20 @@ export struct TopicPage {
           this.topic = undefined; this.topicCategory = undefined; this.topicBookmarkId = 0;
           this.posts = [];
         }
+        const anchor: RectResult | undefined = readingEarly ? this.readerAnchor() : undefined;
         this.error = failureMessage(error);
+        this.preserveReaderAnchor(anchor);
+        if (error instanceof ForumApiError && error.kind !== ForumErrorKind.AuthenticationRequired &&
+          error.kind !== ForumErrorKind.VerificationRequired && error.kind !== ForumErrorKind.Forbidden) {
+          this.detailPlainError = this.error;
+        }
       }
     } finally {
       if (this.detailRequest === detailRequest) { this.detailRequest = undefined; }
-      if (request === this.generation) { this.loading = false; this.refreshing = false; }
-      this.rebuild();
+      if (request === this.generation && !readingEarly) {
+        this.loading = false; this.refreshing = false;
+        this.rebuild();
+      }
     }
   }
 
@@ -1280,6 +1342,8 @@ export struct TopicPage {
     if (ids.length === 0) { return; }
     const request: number = this.generation;
     const anchor: number = this.currentNumber;
+    // Manual pagination may already include the first post. Retire its separate read.
+    if (previous && ids.includes(this.stream[0])) { this.detailRequest?.cancel(); }
     this.loading = true;
     try {
       const result: Post[] = await forumApi.fetchPosts(this.topicId, ids);
@@ -2030,7 +2094,9 @@ export struct TopicPage {
                   Row({ space: 10 }) {
                     Button('重试', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(40)
                       .enabled(!this.loading && !this.writeBusy).onClick(() => { this.reload(this.pendingNumber || this.failedInitialFloor || this.currentNumber); })
-                    Button('登录 / 完成验证', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(40).onClick(this.onLogin)
+                    if (this.error !== this.detailPlainError) {
+                      Button('登录 / 完成验证', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(40).onClick(this.onLogin)
+                    }
                   }.width('100%')
                 }.padding(16).backgroundColor($r('app.color.selected_background')).width('100%')
               } else if (this.topic === undefined) {

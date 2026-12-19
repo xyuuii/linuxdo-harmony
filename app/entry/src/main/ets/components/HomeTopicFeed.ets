@@ -21,6 +21,7 @@ class HomeFeedPage {
 @ComponentV2
 export struct HomeTopicFeed {
   @Param reloadSignal: number = 0;
+  @Param connectionVersion: number = 0;
   @Param refreshTopSignal: number = 0;
   @Param active: boolean = true;
   @Param pins: TopicPins | undefined = undefined;
@@ -306,7 +307,7 @@ export struct HomeTopicFeed {
             prefetch: this.shouldPrefetch(page.index), foreground: forumSession.foreground, appearance: this.appearance,
             browseCategoryId: this.selectedCategoryId, tagName: this.selectedTag,
             sortOrder: this.sortValues[this.sortIndex], topPeriod: this.periodValues[this.periodIndex],
-            reloadSignal: this.reloadSignal, ownerId: this.ownerId, refreshTopSignal: page.refreshSignal,
+            connectionVersion: this.connectionVersion, reloadSignal: this.reloadSignal, ownerId: this.ownerId, refreshTopSignal: page.refreshSignal,
             onFirstPageLoaded: (): void => {
               if (page.index === this.filterIndex || page.index === this.targetIndex) { this.firstPageReady = true; }
             },

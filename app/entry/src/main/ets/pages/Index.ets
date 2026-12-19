@@ -67,6 +67,7 @@ struct Index {
   @Local currentIndex: number = 0;
   @Local paths: NavPathStack = new NavPathStack();
   @Local dataVersion: number = 0;
+  @Local connectionVersion: number = 0;
   @Local dns: ForumDnsSettings = forumDns;
   @Local draftsRevision: number = 0;
   @Local latestRefreshSignal: number = 0;
@@ -165,7 +166,7 @@ struct Index {
   }
 
   private refreshAfterDnsChange(): void {
-    this.dataVersion++;
+    this.connectionVersion++;
     if (!this.showBrowser && !this.showAuthPopup) { void forumSession.refresh(); }
   }
 
@@ -495,13 +496,13 @@ struct Index {
         TopicFeed({ title: (param as ForumRoute).categoryName, categoryId: (param as ForumRoute).categoryId,
           categorySlug: (param as ForumRoute).categorySlug, appearance: this.appearance,
           bottomInset: this.bottomInset,
-          reloadSignal: this.dataVersion + forumSession.revision,
+          reloadSignal: this.dataVersion + this.connectionVersion + forumSession.revision,
           onOpenTopic: (id: number, number: number): void => { this.openTopic(id, number); }, onVerify: (): void => { this.openBrowser(); } })
       }.title((param as ForumRoute).categoryName).padding({ top: this.topInset }).backgroundColor($r('app.color.page_background'))
     } else if (name === 'tag') {
       NavDestination() {
         TopicFeed({ tagName: (param as ForumRoute).tagName, appearance: this.appearance,
-          bottomInset: this.bottomInset, reloadSignal: this.dataVersion + forumSession.revision,
+          bottomInset: this.bottomInset, reloadSignal: this.dataVersion + this.connectionVersion + forumSession.revision,
           onOpenTopic: (id: number, number: number): void => { this.openTopic(id, number); },
           onVerify: (): void => { this.openBrowser(); } })
       }.title('# ' + (param as ForumRoute).tagName).padding({ top: this.topInset }).backgroundColor($r('app.color.surface'))
@@ -561,6 +562,7 @@ struct Index {
         HdsTabs({ controller: this.controller, index: this.currentIndex }) {
           TabContent() {
             HomeTopicFeed({ pins: this.pins, appearance: this.appearance, reloadSignal: this.dataVersion,
+              connectionVersion: this.connectionVersion,
               ownerId: forumSession.user?.id ?? 0,
               barsCollapsed: this.navigationCollapsed,
               refreshTopSignal: this.latestRefreshSignal,
@@ -579,7 +581,7 @@ struct Index {
           }.height('100%')
             .tabBar(new BottomTabBarStyle({ normal: new SymbolGlyphModifier($r('sys.symbol.message')) }, '话题'))
           TabContent() {
-            CategoriesPage({ reloadSignal: this.dataVersion + forumSession.revision, ownerId: forumSession.user?.id ?? 0,
+            CategoriesPage({ reloadSignal: this.dataVersion + this.connectionVersion + forumSession.revision, ownerId: forumSession.user?.id ?? 0,
               topInset: this.topInset, bottomInset: this.bottomInset,
               appearance: this.appearance,
               active: this.currentIndex === 1 && this.mainPageVisible && !this.showBrowser && this.paths.size() === 0,
@@ -595,7 +597,7 @@ struct Index {
           }.height('100%')
             .tabBar(new BottomTabBarStyle({ normal: new SymbolGlyphModifier($r('sys.symbol.square_grid_2x2')) }, '目录'))
           TabContent() {
-            SearchPage({ reloadSignal: this.dataVersion + forumSession.revision,
+            SearchPage({ reloadSignal: this.dataVersion + this.connectionVersion + forumSession.revision,
               active: this.currentIndex === 2 && this.mainPageVisible && !this.showBrowser && this.paths.size() === 0,
               appearance: this.appearance,
               topInset: this.topInset, bottomInset: this.bottomInset,

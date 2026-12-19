@@ -474,7 +474,8 @@ export class ForumApi {
               (error.code === 2300047 ? ForumErrorKind.VerificationRequired :
                 error.code === 2300028 ? ForumErrorKind.Timeout : ForumErrorKind.Network);
             reject(new ForumApiError(kind, 0, writing ? '提交结果未确认，请刷新后检查，避免重复提交' :
-              error.code === 2300047 ? '社区请求需要网页跳转，请打开网页验证' : '无法连接社区，请检查网络后重试'));
+              error.code === 2300047 ? '社区请求需要网页跳转，请打开网页验证' :
+                error.code === 2300028 ? '连接超时，请检查网络后重试' : '无法连接社区，请检查网络后重试'));
           });
         });
       const responseHeaders: Record<string, ResponseHeaderValue> = typeof response.header === 'string' ?
@@ -524,7 +525,9 @@ export class ForumApi {
     }
     if (status === 429) {
       const retry: number = Number(response.headers['retry-after'] ?? '0');
-      throw new ForumApiError(ForumErrorKind.RateLimited, status, '请求过于频繁，请稍后重试', Number.isFinite(retry) ? Math.max(0, retry) : 0);
+      const message: string = Number.isSafeInteger(retry) && retry > 0 ?
+        '请求过于频繁，请在 ' + retry + ' 秒后重试' : '请求过于频繁，请稍后重试';
+      throw new ForumApiError(ForumErrorKind.RateLimited, status, message, Number.isFinite(retry) ? Math.max(0, retry) : 0);
     }
     if (status === 404) { throw new ForumApiError(ForumErrorKind.NotFound, status, '内容不存在或当前账号无法访问'); }
     if (status >= 300 && status < 400) { throw new ForumApiError(ForumErrorKind.VerificationRequired, status, '社区要求网页跳转，请在网页中完成登录或验证'); }

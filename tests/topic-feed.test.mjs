@@ -54,7 +54,7 @@ function runtime() {
     ForumErrorKind: { VerificationRequired: 'verification', AuthenticationRequired: 'authentication' },
     setInterval: callback => { const id = ++nextTimer; timers.set(id, callback); return id; },
     clearInterval: id => { timers.delete(id); },
-    forumApi: { fetchTopicFeed: (filter, page, token, options) => fetch(filter, page, token, options),
+    forumApi: { getSessionGeneration: () => 1, fetchTopicFeed: (filter, page, token, options) => fetch(filter, page, token, options),
       fetchCategoryTopics: (_, __, page, token) => fetch('category', page, token),
       fetchCategories: () => new Promise((resolve, reject) => { categoryRequests.push({ resolve, reject }); }) }
   });
@@ -563,4 +563,46 @@ test('reconnect: a queued refresh never replays a failed request automatically',
   assert.equal(requests.length, 1);
   assert.equal(feed.needsVerification, true);
   assert.equal(feed.pendingTopRefresh, false);
+});
+
+function endpointChanged(page) {
+  // Earlier versions delivered resolver changes as a full data reload.
+  if(page.connectionChanged) page.connectionChanged();
+  else page.onReload();
+}
+
+test('connection: the selected healthy feed remains readable during endpoint revalidation',async()=>{
+  const {feed,requests}=runtime();
+  feed.appear();await finish(requests[0],[item(7)]);
+  endpointChanged(feed);
+  assert.equal(requests.length,2);
+  assert.deepEqual(ids(feed),[7]);
+  assert.equal(feed.busy,true);
+  await finish(requests[1],[item(9)]);
+  assert.deepEqual(ids(feed),[9]);
+});
+
+test('connection: neither a new account nor an authorization failure may retain previous feed data',async()=>{
+  for(const kind of ['owner','session','authentication','verification','forbidden','network']) {
+    const {feed,requests,ForumApiError}=runtime();
+    feed.appear();await finish(requests[0],[item(7)]);
+    if(kind==='owner') feed.ownerId=22;
+    if(kind==='session') feed.loadedSession=55;
+    endpointChanged(feed);
+    if(kind==='owner'||kind==='session') assert.deepEqual(ids(feed),[]);
+    requests[1].reject(Object.assign(new ForumApiError('denied'),{kind}));await flush();
+    assert.deepEqual(ids(feed),[]);
+    assert.equal(feed.loaded,false);
+    assert.equal(feed.error,'denied');
+    assert.equal(requests.length,2);
+  }
+});
+
+test('connection: interrupted first page still starts over on a new endpoint, and explicit reload clears rows',async()=>{
+  const {feed,requests}=runtime();
+  feed.appear(); endpointChanged(feed);
+  assert.equal(requests[0].token.cancelled,true);
+  await finish(requests[0],[item(1)]);await finish(requests[1],[item(2)]);
+  assert.deepEqual(ids(feed),[2]);
+  feed.onReload();assert.deepEqual(ids(feed),[]);
 });

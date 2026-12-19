@@ -15,6 +15,7 @@ export struct TopicFeed {
   @Param sortOrder: string = '';
   @Param topPeriod: string = 'weekly';
   @Param reloadSignal: number = 0;
+  @Param connectionVersion: number = 0;
   @Param ownerId: number = 0;
   @Param refreshTopSignal: number = 0;
   @Param active: boolean = true;
@@ -42,6 +43,8 @@ export struct TopicFeed {
   @Local retrying: boolean = false;
   @Local generation: number = 0;
   private failedReset: boolean = true;
+  private loadedOwner: number = -1;
+  private loadedSession: number = -1;
   private request: RequestCancellation | undefined = undefined;
   private autoTimer: number = -1;
   private visible: boolean = false;
@@ -153,6 +156,16 @@ export struct TopicFeed {
     this.configureTimer();
   }
 
+  @Monitor('connectionVersion')
+  connectionChanged(): void {
+    // Keep an already successful page usable only for the same owner and session.
+    if (this.visible && this.active && this.foreground && this.loaded && this.items.length > 0 &&
+      !this.busy && !this.error && this.ownerId === this.loadedOwner &&
+      this.loadedSession === forumApi.getSessionGeneration()) {
+      void this.load(true, false, true);
+    } else { this.onReload(); }
+  }
+
   @Monitor('reloadSignal', 'ownerId')
   onReload(): void {
     this.cancelRequest();
@@ -214,7 +227,7 @@ export struct TopicFeed {
     } catch (_) {}
   }
 
-  private async load(reset: boolean, retry: boolean = false): Promise<void> {
+  private async load(reset: boolean, retry: boolean = false, connectionRefresh: boolean = false): Promise<void> {
     if (!this.visible || (!this.active && (!this.prefetch || this.loaded || !reset))) { return; }
     if (this.busy && !reset) { return; }
     this.request?.cancel();
@@ -245,6 +258,8 @@ export struct TopicFeed {
       });
       this.page = page;
       this.hasMore = result.hasMore;
+      this.loadedOwner = this.ownerId;
+      this.loadedSession = forumApi.getSessionGeneration();
       this.loaded = true;
       if (page === 0) { this.onFirstPageLoaded(); }
       if (this.items.some((item: TopicListItem): boolean => item.topic.categoryId > 0 && item.category === undefined)) {
@@ -253,6 +268,9 @@ export struct TopicFeed {
     } catch (error) {
       if (this.generation !== generation) { return; }
       this.pendingTopRefresh = false;
+      if (connectionRefresh) {
+        this.items = []; this.page = 0; this.hasMore = true; this.loaded = false;
+      }
       this.failedReset = reset;
       this.error = error instanceof ForumApiError ? error.message : '话题暂时无法加载，请检查网络后重试。';
       this.needsVerification = error instanceof ForumApiError &&

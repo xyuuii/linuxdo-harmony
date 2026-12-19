@@ -91,7 +91,7 @@ function readerRuntime() {
     ScrollState,
     curves: { springMotion: (...args) => ({ spring: args }) },
     forumApi: api, ForumApiError, ForumErrorKind: { Cancelled: 'cancelled', Forbidden: 'forbidden',
-      AuthenticationRequired: 'authentication_required', NotFound: 'not_found' },
+      AuthenticationRequired: 'authentication_required', VerificationRequired: 'verification_required', NotFound: 'not_found' },
     RequestCancellation: class { isCancelled = false; cancel() { this.isCancelled = true; } },
     http: { createHttp: prohibited }, fileIo: { open: prohibited },
     picker: { DocumentViewPicker: prohibited },
@@ -110,7 +110,7 @@ function readerRuntime() {
       scrollToIndex(...args) { this.indexCalls.push(args); }
       scrollEdge(...args) { this.edgeCalls.push(args); }
     },
-    ScrollAlign: { START: 'start' },
+    ScrollAlign: { START: 'start' }, LengthMetrics: { vp: n => n },
     Edge: { Top: 'top' },
     window: { getLastWindow: async () => ({ setWindowSystemBarProperties: async value => { bars.push(value); } }) },
     $r: id => ({ id }),
@@ -1458,5 +1458,121 @@ test('inbox: only the visible requested post in the foreground topic confirms de
     if (block==='other-post') page.currentNumber=8;
     page.postVisibilityChanged(block==='missing'?8:7,true);
     assert.deepEqual(seen,block==='none'?[[42,7]]:[],block);
+  }
+});
+
+async function splitDetail() {
+  const state=readerRuntime();
+  const {page,api,productionReload}=state;
+  Object.assign(page,{topicId:100,postNumber:7,entered:true,topicOwnerId:7});
+  const replies=[imagePost(7,'reply'),imagePost(8,'next')];
+  api.fetchTopic=async()=>({id:100,title:'fixture',postStream:{posts:replies,stream:[1,6,7,8]}});
+  const root=Promise.withResolvers();
+  api.fetchPosts=(id,ids,token)=>{Object.assign(state,{id,ids,token});return root.promise;};
+  state.request=productionReload(7);
+  state.root=root;
+  await new Promise(resolve=>setImmediate(resolve));
+  return state;
+}
+
+test('connection: reply is reachable before its supplemental first post without a second jump',async()=>{
+  const {page,request,root,layout}=await splitDetail();
+  assert.equal(page.loading,false);
+  assert.deepEqual(page.rows.map(r=>r.post.id),[7,8]);
+  layout();
+  assert.equal(page.currentNumber,7);
+  assert.deepEqual(page.scroller.indexCalls,[[2,false,'start']]);
+  root.resolve([imagePost(1,'first')]);await request;layout();
+  assert.equal(page.readerPrimaryPost.id,1);
+  assert.equal(page.currentNumber,7);
+  assert.equal(page.scroller.indexCalls.length,1);
+});
+
+test('connection: leaving before the first post cancels the supplementary read and rejects its late result',async()=>{
+  const {page,request,root,token,layout}=await splitDetail();
+  page.hideFromNavigation();
+  root.resolve([imagePost(1,'old')]);await request;layout();
+  assert.equal(token?.isCancelled,true);
+  assert.equal(page.readerPrimaryPost,undefined);
+  assert.equal(page.error,'');
+  assert.deepEqual(page.scroller.indexCalls,[]);
+});
+
+test('connection: delayed first post uses the current measured row, not the original requested floor',async()=>{
+  const {page,request,root,layout}=await splitDetail();
+  layout();page.scroller.indexCalls=[];
+  page.scroller.getItemRect=index=>({x:0,y:index===3?-94:0,width:328,height:240});
+  page.currentNumber=8;
+  root.resolve([imagePost(1,'first')]);await request;layout();
+  assert.equal(page.currentNumber,8);
+  assert.deepEqual(page.scroller.indexCalls,[[4,false,'start',{extraOffset:150}]]);
+});
+
+test('connection: the previous-page action replaces an overlapping first-post request',async()=>{
+  const {page,api,request,root,token,layout,ForumApiError}=await splitDetail();
+  layout();
+  let ids;
+  api.fetchPosts=async(_,values)=>{ids=values;return [imagePost(1,'new'),imagePost(6,'prev')];};
+  await page.loadSlice(true);
+  root.reject(new ForumApiError('cancelled','aborted old fetch'));await request;layout();
+  assert.equal(token?.isCancelled,true);
+  assert.deepEqual(ids,[1,6]);
+  assert.equal(page.readerPrimaryPost.cooked,'new');
+  assert.equal(page.error,'');
+});
+
+test('connection: late first post cannot populate a new owner or a stale reader',async()=>{
+  const {page,session,request,root}=await splitDetail();
+  session.user={id:8};
+  root.resolve([imagePost(1,'previous account')]);await request;
+  assert.equal(page.readerPrimaryPost,undefined);
+});
+
+test('connection: a session confirmation retains an in-flight initial floor only within its original identity',async()=>{
+  for (const change of ['same','account','generation']) {
+    const {page,api,productionReload,session,reads}=readerRuntime();
+    Object.assign(page,{topicId:100,entered:true,postNumber:7});
+    let resolve;
+    api.fetchTopic=()=>new Promise(r=>{resolve=r;});
+    const pending=productionReload(7);
+    if(change==='account')session.user={id:9};
+    if(change==='generation')api.getSessionGeneration=()=>1;
+    session.revision++;page.accountChanged();
+    resolve({id:100,title:'old',postStream:{posts:[imagePost(7,'old')],stream:[7]}});
+    await pending;
+    assert.deepEqual(reads,[change==='same'?7:1],change);
+    assert.deepEqual(page.posts,[]);
+  }
+});
+
+test('connection: only login, verification or permission errors suggest authentication for failed initial details',async()=>{
+  const label=topicSource.match(/if \((this\.error !== this\.detailPlainError)\) \{\s*Button\('登录/);
+  const show=label?new Function('return '+label[1]):()=>true;
+  for (const kind of ['network','not_found','timeout','rate_limited','rejected','authentication_required','verification_required','forbidden']) {
+    const {page,api,productionReload,ForumApiError}=readerRuntime();
+    Object.assign(page,{topicId:100,entered:true,postNumber:7});
+    api.fetchTopic=async()=>{throw new ForumApiError(kind,kind);};
+    await productionReload(7);
+    assert.equal(show.call(page),['authentication_required','verification_required','forbidden'].includes(kind),kind);
+  }
+});
+
+test('connection: late same-session startup confirmation cannot replay a failed empty reader',async()=>{
+  for (const kind of ['network','rate_limited','rejected','verification_required','forbidden']) {
+    const {page,api,productionReload,ForumApiError,reads,session}=readerRuntime();
+    Object.assign(page,{topicId:100,entered:true,postNumber:7});
+    api.fetchTopic=async()=>{throw new ForumApiError(kind,kind);};
+    await productionReload(7);
+    session.revision++;page.accountChanged();
+    if (kind==='verification_required'||kind==='forbidden') {
+      assert.equal(reads.length,1);
+    } else {
+      assert.deepEqual(reads,[]);
+      assert.equal(page.failedInitialFloor,7);
+      assert.equal(page.error,kind);
+      session.user={id:19};session.revision++;page.accountChanged();
+      assert.deepEqual(reads,[1]);
+      assert.equal(page.error,'');
+    }
   }
 });
