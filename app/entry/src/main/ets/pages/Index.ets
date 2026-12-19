@@ -565,7 +565,7 @@ struct Index {
                 this.readNavigationScroll(0, offset, state, source, atTop);
               },
               active: this.currentIndex === 0 && this.mainPageVisible && !this.showBrowser && this.paths.size() === 0,
-              onOpenTopic: (id: number, number: number): void => { this.openTopic(id, number); },
+              onOpenTopic: (id: number, number: number): void => { if (this.mainPageVisible) { this.openTopic(id, number); } },
               onVerify: (): void => { this.openBrowser(); }, onNewTopic: (): void => { this.openNewTopic(); },
               onCategories: (): void => {
                 this.resetNavigation(); this.currentIndex = 1; this.controller.changeIndex(1);

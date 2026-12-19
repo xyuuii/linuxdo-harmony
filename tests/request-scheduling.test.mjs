@@ -205,3 +205,84 @@ test('cancelling a reserved reader during recovery releases its slot without del
   assert.deepEqual(calls, [[session, 100]]);
   assert.equal(timers.size, 0);
 });
+
+test('one visible action can pass a group of speculative reads only once', async () => {
+  const { api, calls, advance, timers } = runtime();
+  const work = [api.get(latest), api.fetchCategories(false, undefined, true),
+    api.get('/new.json?page=0', undefined, { prefetch: true }),
+    api.get('/hot.json?page=0', undefined, { prefetch: true })];
+  const readers = Array.from({ length: 8 }, (_, i) => '/reader-' + i);
+  for (const name of readers) work.push(api.get(name, undefined, { interactive: true }));
+  await advance(12000);
+  await Promise.all(work);
+  assert.deepEqual(calls.map(c => c[0]), [latest, readers[0], '/categories.json?include_subcategories=true',
+    '/new.json?page=0', '/hot.json?page=0', ...readers.slice(1)]);
+  assert.deepEqual(calls.map(c => c[1]), calls.map((_, i) => i * 1000));
+  assert.equal(timers.size, 0);
+});
+
+test('writes, sessions and ordinary reads stay in place even between speculative and interactive work', async () => {
+  for (const [path, method] of [['/put', 'PUT'], ['/post', 'POST'], [session, 'GET'], ['/session/csrf.json', 'GET'],
+    ['/ordinary', 'GET']]) {
+    const { api, calls, advance } = runtime();
+    const jobs = [api.get(latest), api.get('/warm', undefined, { prefetch: true }),
+      api.request({ method, path, priority: method === 'GET' ? undefined : { prefetch: true } }),
+      api.get('/reader', undefined, { interactive: true })];
+    await advance(3000); await Promise.all(jobs);
+    assert.deepEqual(calls, [[latest, 0], ['/warm', 1000], [path, 2000], ['/reader', 3000]]);
+  }
+});
+
+test('joining a category backfill from a visible page prevents deferral without a second request', async () => {
+  const { api, advance, calls } = runtime();
+  const jobs = [api.get(latest), api.fetchCategories(false, undefined, true),
+    api.get('/reader', undefined, { interactive: true })];
+  await advance(100);
+  jobs.push(api.fetchCategories());
+  await advance(1900); await Promise.all(jobs);
+  assert.deepEqual(calls, [[latest, 0], ['/categories.json?include_subcategories=true', 1000], ['/reader', 2000]]);
+});
+
+test('a cancelled click does not consume a grant or the opportunity to yield', async () => {
+  const { api, calls, advance, cancelled, token } = runtime();
+  const stale = token();
+  const jobs = [api.get(latest), api.get('/optional', undefined, { prefetch: true }),
+    assert.rejects(api.get('/stale', stale, { interactive: true }), cancelled)];
+  await advance(100); stale.cancel();
+  jobs.push(api.get('/visible', undefined, { interactive: true }));
+  await advance(1900); await Promise.all(jobs);
+  assert.deepEqual(calls, [[latest, 0], ['/visible', 1000], ['/optional', 2000]]);
+});
+
+test('going into the background before a grant disables foreground preference', async () => {
+  const { api, calls, advance } = runtime();
+  const jobs = [api.get(latest), api.get('/optional', undefined, { prefetch: true }),
+    api.get('/reader', undefined, { interactive: true })];
+  await advance(200); api.setForeground(false);
+  await advance(1800); await Promise.all(jobs);
+  assert.deepEqual(calls, [[latest, 0], ['/optional', 1000], ['/reader', 2000]]);
+});
+
+test('session replacement drops queued reads without erasing the previous transport interval', async () => {
+  const { api, calls, advance, cancelled } = runtime();
+  const first = api.get(latest);
+  const old = assert.rejects(api.get('/old', undefined, { prefetch: true }), cancelled);
+  await advance(100);
+  api.resetSessionContext();
+  const fresh = api.get('/new-session');
+  await advance(899);
+  assert.deepEqual(calls, [[latest, 0]]);
+  await advance(1); await Promise.all([first, old, fresh]);
+  assert.deepEqual(calls, [[latest, 0], ['/new-session', 1000]]);
+});
+
+test('a plain 503 read explains service availability without weakening verification or write uncertainty', () => {
+  const { api } = runtime();
+  const response = { status: 503, body: '{}', headers: {} };
+  assert.throws(() => api.checkResponse(response, false), error =>
+    error.kind === 'rejected' && error.status === 503 && /暂时不可用/.test(error.message));
+  assert.throws(() => api.checkResponse(response, true), error =>
+    error.kind === 'unknown_result' && /结果未确认/.test(error.message));
+  assert.throws(() => api.checkResponse({ ...response, headers: { 'cf-mitigated': 'challenge' } }, false),
+    error => error.kind === 'verification_required');
+});

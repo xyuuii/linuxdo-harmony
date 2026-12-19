@@ -1311,3 +1311,24 @@ test('resize: an explicit nested target takes precedence over an earlier manual 
   assert.equal(page.highlightedId, 7);
   assert.deepEqual(page.scroller.indexCalls, [[3, false, 'start']]);
 });
+
+test('leaving or changing accounts cancels an outstanding detail read without committing stale content', async () => {
+  for (const cause of ['back', 'account']) {
+    const { page, session, productionReload, api } = readerRuntime();
+    Object.assign(page, { topicId: 100, entered: true, topicOwnerId: 7 });
+    let finish, token;
+    api.fetchTopic = (id, number, request, interactive) => {
+      assert.equal(interactive, true);
+      token = request;
+      return new Promise(resolve => { finish = resolve; });
+    };
+    const pending = productionReload(7);
+    if (cause === 'back') page.hideFromNavigation();
+    else { session.user = { id: 8 }; session.revision++; page.accountChanged(); }
+    assert.equal(token.isCancelled, true);
+    finish({ id: 100, title: 'stale', postStream: { posts: [imagePost(7, 'old')], stream: [7] } });
+    await pending;
+    assert.equal(page.topic, undefined);
+    assert.deepEqual(page.posts, []);
+  }
+});

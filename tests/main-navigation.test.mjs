@@ -247,3 +247,20 @@ test('home immersive preference keeps navigation visible until enabled, with acc
   navigation.readNavigationScroll(0, 60, ScrollState.Scroll, ScrollSource.DRAG);
   assert.equal(navigation.navigationCollapsed, false);
 });
+
+test('a repeated home row callback cannot push twice before the pager receives its inactive state', () => {
+  const home = indexSource.slice(indexSource.indexOf('HomeTopicFeed({ pins:'), indexSource.indexOf('onNewTopic:'));
+  const click = home.match(/onOpenTopic: [^\n]+?=> \{([^\n]*)\},/);
+  assert.ok(click);
+  const routes = indexSource.slice(indexSource.indexOf('  private pushRoute('), indexSource.indexOf('  private compose('));
+  const { IndexClicks } = load('export class IndexClicks {\n' + routes +
+    '\nclick(id: number, number: number): void {' + click[1] + '}\n}', { ForumRoute: class {} });
+  const page = new IndexClicks();
+  const stack = [];
+  Object.assign(page, { mainPageVisible: true, paths: { pushPath: value => stack.push(value) }, resetNavigation() {} });
+  page.click(11, 7); page.click(11, 7);
+  assert.equal(stack.length, 1);
+  page.mainPageVisible = true;
+  page.click(11, 7);
+  assert.equal(stack.length, 2);
+});

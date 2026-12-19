@@ -429,3 +429,19 @@ test('compact pinned entries preserve first-unread routing and ignore a removed 
   feed.openPinned(8);
   assert.deepEqual(opened, [[8, 15], [8, 1]]);
 });
+
+test('a queued neighbor loses its speculative status on selection, while a pull is interactive', async () => {
+  const { createFeed, requests } = runtime();
+  const page = createFeed(1, false, true);
+  page.appear();
+  const queued = page.queuedRead;
+  assert.equal(queued.prefetch, true);
+  policy(page, true, true);
+  assert.equal(queued.prefetch, false);
+  assert.equal(requests.length, 1);
+  await finish(requests[0], [item(11)]);
+  page.refreshFromPull();
+  assert.equal(page.queuedRead.interactive, true);
+  await finish(requests[1], [item(12)]);
+  assert.equal(page.queuedRead, undefined);
+});

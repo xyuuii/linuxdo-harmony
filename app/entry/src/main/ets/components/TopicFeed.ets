@@ -1,5 +1,5 @@
 import { Category, TopicListItem, TopicPage, TopicFeedFilter, topicFeedFilters, flattenCategories } from '../models/ForumModels';
-import { forumApi, ForumApiError, ForumErrorKind, RequestCancellation } from '../services/ForumApi';
+import { forumApi, ForumApiError, ForumErrorKind, RequestCancellation, ReadPriority } from '../services/ForumApi';
 import { AppearanceSettings } from '../models/AppearanceSettings';
 import { TopicRow, PinnedTopicsBlock, ForumErrorView } from './ForumComponents';
 import { splitTopicFeed, TopicFeedSections } from '../services/TopicFeedPresentation';
@@ -45,6 +45,7 @@ export struct TopicFeed {
   private consumedRefreshTopSignal: number = 0;
   private pendingTopRefresh: boolean = false;
   private requestIsInitial: boolean = false;
+  private queuedRead: ReadPriority | undefined = undefined;
 
   @Computed
   get sections(): TopicFeedSections { return splitTopicFeed(this.items); }
@@ -110,6 +111,7 @@ export struct TopicFeed {
   private cancelRequest(): void {
     this.request?.cancel();
     this.request = undefined;
+    this.queuedRead = undefined;
     this.generation++;
     this.busy = false;
     this.refreshing = false;
@@ -139,6 +141,8 @@ export struct TopicFeed {
 
   @Monitor('active', 'prefetch', 'appearance.autoRefresh')
   onRefreshPolicy(): void {
+    // A queued neighbor is no longer speculative once the reader selects it.
+    if (this.active && this.queuedRead !== undefined) { this.queuedRead.prefetch = false; }
     if (!this.active) {
       this.pendingTopRefresh = false;
       this.consumedRefreshTopSignal = this.refreshTopSignal;
@@ -175,7 +179,7 @@ export struct TopicFeed {
     try {
       // This shares ForumApi's cache/in-flight request with category and reader pages.
       // Topic text is already visible; missing taxonomy must never block the feed.
-      const categories: Category[] = flattenCategories(await forumApi.fetchCategories());
+      const categories: Category[] = flattenCategories(await forumApi.fetchCategories(false, undefined, true));
       if (this.generation !== generation) { return; }
       this.items = this.items.map((item: TopicListItem): TopicListItem => {
         return { topic: item.topic, authorUsername: item.authorUsername, avatarUrl: item.avatarUrl,
@@ -193,6 +197,8 @@ export struct TopicFeed {
     const generation: number = ++this.generation;
     this.busy = true;
     this.requestIsInitial = reset && !this.loaded;
+    this.queuedRead = { prefetch: this.requestIsInitial && this.prefetch && !this.active,
+      interactive: this.active && reset && this.refreshing };
     this.error = '';
     this.needsVerification = false;
     const page: number = reset ? 0 : this.page + 1;
@@ -201,7 +207,7 @@ export struct TopicFeed {
       const result: TopicPage = this.categoryId > 0 ?
         await forumApi.fetchCategoryTopics(this.categorySlug, this.categoryId, page, token) :
         await forumApi.fetchTopicFeed(filter, page, token, { categoryId: this.browseCategoryId,
-          tagName: this.tagName, sortOrder: this.sortOrder, topPeriod: this.topPeriod });
+          tagName: this.tagName, sortOrder: this.sortOrder, topPeriod: this.topPeriod }, this.queuedRead);
       if (this.generation !== generation) { return; }
       const combined: TopicListItem[] = reset ? result.items : this.items.concat(result.items);
       const seen: Set<number> = new Set<number>();
@@ -225,6 +231,7 @@ export struct TopicFeed {
       if (this.generation === generation) {
         this.busy = false; this.refreshing = false; this.requestIsInitial = false;
         this.request = undefined;
+        this.queuedRead = undefined;
         this.refreshLatestFromTop();
       }
     }

@@ -593,6 +593,7 @@ export struct TopicPage {
   private topicOwnerId: number = 0;
   private reactionEmojiOwnerId: number = 0;
   private reactionEmojiGeneration: number = -1;
+  private detailRequest: RequestCancellation | undefined = undefined;
   private writeRequest: RequestCancellation | undefined = undefined;
   private readonly source: TopicRowsSource = new TopicRowsSource();
   private readonly scroller: Scroller = new Scroller();
@@ -805,6 +806,7 @@ export struct TopicPage {
 
   @Monitor('session.revision')
   accountChanged(): void {
+    this.detailRequest?.cancel();
     this.activeShareDismiss = undefined;
     this.sharingPanelOpen = false;
     this.showTopicOptions = false;
@@ -1154,6 +1156,8 @@ export struct TopicPage {
     const owner: number = this.session.user?.id || 0;
     this.loading = true;
     this.error = '';
+    const detailRequest: RequestCancellation = new RequestCancellation();
+    this.detailRequest = detailRequest;
     let receivedDetail: boolean = false;
     try {
       if (this.restoreOwnerPin) {
@@ -1161,7 +1165,7 @@ export struct TopicPage {
         if (request !== this.generation || this.hidden || (this.session.user?.id || 0) !== owner) { return; }
         number = this.pins?.find(owner, this.topicId)?.floor ?? 1;
       }
-      const detail: TopicDetail = await forumApi.fetchTopic(this.topicId, number);
+      const detail: TopicDetail = await forumApi.fetchTopic(this.topicId, number, detailRequest, true);
       if (request !== this.generation || this.hidden || (this.session.user?.id || 0) !== owner) { return; }
       receivedDetail = true;
       this.restoreOwnerPin = false;
@@ -1208,6 +1212,7 @@ export struct TopicPage {
         this.error = failureMessage(error);
       }
     } finally {
+      if (this.detailRequest === detailRequest) { this.detailRequest = undefined; }
       if (request === this.generation) { this.loading = false; this.refreshing = false; }
       this.rebuild();
     }
@@ -2103,7 +2108,7 @@ export struct TopicPage {
         this.startReadingTimer();
         this.reload(number);
       })
-      .onHidden(() => { this.savePinnedFloor(); this.dismissEndFeedback(); this.scrollPolicy.reset(); this.showPicture = false;
+      .onHidden(() => { this.detailRequest?.cancel(); this.savePinnedFloor(); this.dismissEndFeedback(); this.scrollPolicy.reset(); this.showPicture = false;
         this.quoteRequest?.cancel(); this.quoteRequest = undefined; this.showFlag = false; this.flagTarget = undefined;
         this.showHistory = false; this.historyTarget = undefined;
         this.replyAlignmentIndex = -1;
