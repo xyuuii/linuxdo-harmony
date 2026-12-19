@@ -1214,3 +1214,23 @@ test('zero movement and programmatic scrolling preserve the queued jump', () => 
   assert.equal(page.currentNumber, 7);
   assert.deepEqual(page.scroller.indexCalls, [[7, false, 'start']]);
 });
+
+test('latest replies keeps the reading window if the tail has no readable reply', async () => {
+  for (const result of [[], [imagePost(1, 'root')]]) {
+    const { page, api, messages } = readerRuntime();
+    const posts = [imagePost(1, 'root'), imagePost(7, 'current')];
+    Object.assign(page, { posts, topicId: 100, entered: true, topicOwnerId: 7, currentNumber: 7,
+      highlightedId: 7, sliceStart: 0, sliceEnd: 1, consumed: [1, 7],
+      topic: { id: 100, postStream: { posts, stream: [1, 7, 85] } } });
+    page.rebuild();
+    api.fetchPosts = async () => result;
+    await page.tail();
+    assert.deepEqual(page.rows.map(r => r.post.postNumber), [1, 7]);
+    assert.deepEqual(page.consumed, [1, 7]);
+    assert.equal(page.sliceEnd, 1);
+    assert.equal(page.currentNumber, 7);
+    assert.equal(page.highlightedId, 7);
+    assert.equal(page.loading, false);
+    assert.ok(messages.length > 0);
+  }
+});

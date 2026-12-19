@@ -226,3 +226,75 @@ test('only explicit unfiltered global submissions open a link, without a search 
   assert.equal(searches, 4);
   assert.equal(opened.length, 1);
 });
+
+function searchScreen() {
+  const raw = readFileSync(new URL('../app/entry/src/main/ets/pages/SearchPage.ets', import.meta.url), 'utf8');
+  const body = raw.slice(raw.indexOf('  @Param appearance:'), raw.indexOf('  @Builder\n  filtersSheet'))
+    .replace(/@(Param|Local|Event) /g, '').replace(/@(Computed|Monitor\([^\n]*\))\s*/g, '');
+  const compiled = ts.transpileModule('export class Screen {\n' + body + '\n}', {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
+  }).outputText;
+  const calls = [], remembered = [], opened = [];
+  const session = { user: { id: 7 } };
+  const bindings = { ...policy, ...models, ...load('services/TopicLink.ets'), forumSession: session,
+    Scroller: class { scrollEdge() {} }, loadAppearanceSettings: () => ({}), Edge: { Top: 0 },
+    RequestCancellation: load('services/ForumApi.ets', { ...models, ...wire }).RequestCancellation,
+    forumApi: { async search(q) { calls.push(q); return { items: [], excerpts: new Map(), hasMore: false }; } } };
+  const exports = {};
+  new Function('exports', ...Object.keys(bindings), compiled)(exports, ...Object.values(bindings));
+  const page = new exports.Screen();
+  Object.assign(page, { visible: true, historyOwnerId: 7, historyScopeId: 0, onOpenTopic: (...args) => opened.push(args),
+    historyStore: { async remember(id, item) { remembered.push(item); return [item]; } } });
+  return { page, calls, remembered, opened };
+}
+
+test('implicit search paths never send, save or navigate an unfiltered direct topic link', async () => {
+  const { page, calls, remembered, opened } = searchScreen();
+  page.query = 'https://linux.do/t/topic/11/123456?u=mock';
+  page.orderIndex = 1;
+  await page.search(true);
+  page.author = 'demo';
+  page.resetFilters();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, []);
+  assert.deepEqual(remembered, []);
+  assert.deepEqual(opened, []);
+  page.submitSearch();
+  assert.deepEqual(opened, [[11, 123456]]);
+  assert.equal(page.query, '');
+});
+
+test('scoped and filtered text searches retain their criteria even for a link-shaped query', async () => {
+  const { page, calls, opened } = searchScreen();
+  page.query = 'https://linux.do/t/topic/11/73';
+  page.topicScopeId = 11;
+  await page.search(true);
+  page.topicScopeId = 0;
+  page.author = 'demo';
+  await page.search(true);
+  assert.deepEqual(calls, [page.query + ' topic:11', page.query + ' @demo']);
+  assert.deepEqual(opened, []);
+});
+
+test('late history writes from an old topic cannot populate the new topic on the same account', async () => {
+  for (const action of ['remember', 'remove']) {
+    const { page } = searchScreen();
+    const wait = deferred();
+    page.historyScopeId = page.topicScopeId = 11;
+    page.historyStore = { [action]: () => wait.promise };
+    const pending = action === 'remember' ? page.remember(entry('old'), 7) : page.removeHistory(entry('old'));
+    page.historyScopeId = page.topicScopeId = 12;
+    page.historyStore = {};
+    page.history = [entry('new')];
+    wait.resolve([entry('old')]);
+    await pending;
+    assert.deepEqual(page.history.map(item => item.query), ['new']);
+  }
+});
+
+test('history labels distinguish sort variants without duplicating default filters', () => {
+  const { page } = searchScreen();
+  assert.equal(page.historySummary(entry('断点续读')), '');
+  assert.equal(page.historySummary(entry('断点续读', { orderIndex: 1 })), '最新帖子');
+  assert.equal(page.historySummary(entry('断点续读', { orderIndex: 2, tags: '阅读' })), '赞最多 · #阅读');
+});

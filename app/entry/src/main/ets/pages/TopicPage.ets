@@ -1245,12 +1245,16 @@ export struct TopicPage {
     if (this.loading || this.writeBusy || this.stream.length === 0) { return; }
     this.resetReaderControls();
     this.loading = true;
-    this.error = '';
     const request: number = this.generation;
     const ids: number[] = this.stream.slice(-20);
     try {
       const result: Post[] = await forumApi.fetchPosts(this.topicId, ids);
       if (request !== this.generation || this.hidden) { return; }
+      if (result.length === 0 || (this.stream.length > 1 && !result.some((post: Post): boolean => post.postNumber > 1))) {
+        this.getUIContext().getPromptAction().showToast({ message: '暂无可读取的最新回复' });
+        return;
+      }
+      this.error = '';
       const root: Post | undefined = this.posts.find((post: Post): boolean => post.postNumber === 1);
       this.posts = root === undefined ? [] : [root];
       this.sliceStart = Math.max(0, this.stream.length - 20);
@@ -1818,6 +1822,7 @@ export struct TopicPage {
           Row({ space: 7 }) {
             SymbolGlyph($r('sys.symbol.message')).fontSize(20).fontColor([$r('app.color.text_primary')])
             Text(this.replyEnabled ? '回复话题' : this.replyLabel).fontSize(14).maxLines(1)
+              .layoutWeight(1).minFontSize('12vp').maxFontSize(14)
               .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.text_primary'))
           }.width('100%').justifyContent(FlexAlign.Start).padding({ left: 16, right: 4 })
         }.height(52).layoutWeight(1).id('topic_reply_entry')
@@ -1837,14 +1842,15 @@ export struct TopicPage {
           Row({ space: 7 }) {
             Column({ space: 5 }) {
               Text(`${this.visibleFloor} / ${this.totalFloors}`).fontSize(12).fontColor($r('app.color.text_primary'))
-                .maxLines(1).minFontSize(10).maxFontSize(12).id('topic_floor_progress')
+                .width('100%').textAlign(TextAlign.Center).maxLines(2).minFontSize('10vp').maxFontSize(12)
+                .constraintSize({ maxHeight: 36 }).id('topic_floor_progress')
               Progress({ value: this.visibleFloor, total: this.totalFloors, type: ProgressType.Linear })
                 .width(46).height(3).color($r('app.color.accent')).backgroundColor($r('app.color.divider'))
                 .accessibilityLevel('no')
-            }
+            }.layoutWeight(1)
             SymbolGlyph($r('sys.symbol.slider_horizontal_2')).fontSize(18).fontColor([$r('app.color.text_primary')])
           }.width('100%').justifyContent(FlexAlign.Center)
-        }.width(90).height(52).id('topic_jump')
+        }.width(90).height(52).padding({ left: 4, right: 6 }).id('topic_jump')
           .backgroundColor(Color.Transparent).stateEffect(false).systemMaterial(uiMaterial.Material.empty)
           .enabled(this.topic !== undefined)
           .accessibilityText(`楼层导航，当前第 ${this.visibleFloor} 楼，共 ${this.totalFloors} 楼`)
