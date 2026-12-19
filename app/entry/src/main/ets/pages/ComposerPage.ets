@@ -81,6 +81,7 @@ export struct ComposerPage {
   @Local saveMessage: string = '';
   @Local saveFailed: boolean = false;
   private draftRevision: number = 0;
+  private categoryClearedByPermissions: boolean = false;
   @Local previewing: boolean = false;
   @Local previewBusy: boolean = false;
   @Local previewCooked: string = '';
@@ -278,6 +279,7 @@ export struct ComposerPage {
 
   private validateCategorySelection(): void {
     if (this.categoryId > 0 && this.selectedCategory() === undefined) {
+      this.categoryClearedByPermissions = true;
       this.categoryId = 0;
       this.error = '草稿原分类当前不可发帖，请重新选择分类。';
     }
@@ -324,6 +326,7 @@ export struct ComposerPage {
         if (this.ownerId === userId && this.draftKey && this.draftKey !== key) { this.initialQuoteApplied = false; }
         this.draftLoaded = false;
         this.draftRevision = 0;
+        this.categoryClearedByPermissions = false;
         this.store = undefined;
         this.saveFailed = false; this.saveMessage = '';
         this.draft = ''; this.initialRaw = ''; this.topicTitle = '';
@@ -409,17 +412,20 @@ export struct ComposerPage {
   }
 
   private changeTopicTitle(value: string): void {
+    if (this.newTopicTitle === value) { return; }
     this.newTopicTitle = value;
     this.scheduleDraftSave();
   }
 
   private changeTags(value: string): void {
+    if (this.tagsText === value) { return; }
     this.tagsText = value;
     this.scheduleDraftSave();
   }
 
   private changeCategory(index: number): void {
     if (index < 0 || index >= this.categories.length) { return; }
+    this.categoryClearedByPermissions = false;
     this.categoryId = this.categories[index].id;
     this.error = '';
     this.scheduleDraftSave();
@@ -436,6 +442,9 @@ export struct ComposerPage {
     if (!this.draftLoaded || !this.draftKey || this.store === undefined ||
       this.submissionSucceeded || this.discardedDraft) { return false; }
     const revision: number = this.draftRevision;
+    // A permission check can clear a restored category without a user edit.
+    // Keep the stored snapshot, including drafts containing only a category.
+    if (this.creatingTopic && this.categoryClearedByPermissions && revision === 0) { return true; }
     // Reading the existing server text is not an edit.
     if (!this.creatingTopic && this.draft === this.initialRaw && this.attachments.length === 0 && revision === 0) { return true; }
     const key: string = this.draftKey;
@@ -588,6 +597,7 @@ export struct ComposerPage {
         this.categories = categories;
         this.permitted = categories.length > 0;
         if (this.selectedCategory() === undefined) {
+          this.categoryClearedByPermissions = true;
           this.categoryId = 0;
           throw new Error('所选分类当前不可发帖，请重新选择分类。');
         }

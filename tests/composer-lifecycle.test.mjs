@@ -954,3 +954,38 @@ test('integrity: a completed edit removes only the target while an undo removes 
     assert.equal(saved.get(replyKey),'previously saved draft');
   }
 });
+
+test('upgrade: closing an unchanged draft with an unavailable category preserves its stored snapshot', async () => {
+  for (const action of ['close', 'hide', 'account']) {
+    const savedDraft = JSON.stringify({ version: 1, title: '', categoryId: 4, tags: '', raw: '' });
+    const { page, permissions, session, saved, key, writes, puts } = runtime({ creatingTopic: true, savedDraft });
+    permissions.categories = [{ id: 9, name: '不同分类' }];
+    page.presentationShown(); await settle();
+    assert.equal(page.categoryId, 0);
+    assert.equal(page.canSubmit, false);
+    page.changeTopicTitle(''); page.changeTags('');
+    if (action === 'close') page.requestClose();
+    if (action === 'hide') page.presentationHidden();
+    if (action === 'account') { session.user = { id: 70 }; session.revision++; page.accountChanged(); }
+    await settle();
+    assert.equal(saved.get(key), savedDraft, action);
+    assert.equal(saved.has('draft_topic_70'), false);
+    assert.deepEqual(puts, []);
+    assert.deepEqual(writes, []);
+  }
+});
+
+test('upgrade: temporarily unavailable categories cannot replace a restored draft until the user edits it', async () => {
+  const { page, permissions, saved, key } = runtime({ creatingTopic: true });
+  const original = saved.get(key);
+  permissions.categories = [{ id: 9, name: '其他分类' }];
+  page.presentationShown(); await settle();
+  assert.equal(page.categoryId, 0);
+  assert.equal(await page.saveDraft(), true);
+  assert.equal(saved.get(key), original);
+  page.changeCategory(0); page.changeDraft('新的本机文字');
+  await page.saveDraft();
+  const next = JSON.parse(saved.get(key));
+  assert.equal(next.categoryId, 9);
+  assert.equal(next.raw, '新的本机文字');
+});
