@@ -201,7 +201,7 @@ export struct HomeTopicFeed {
       ForEach(topicFeedFilters, (filter: TopicFeedFilterOption, index: number) => {
         Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
           Column() {
-            Text(filter.label).fontSize(15).maxLines(1)
+            Text(filter.label).fontSize(15).minFontSize('13vp').maxFontSize(15).maxLines(1)
               .fontWeight(this.filterIndex === index ? FontWeight.Bold : FontWeight.Normal)
               .fontColor(this.filterIndex === index ? $r('app.color.accent') : $r('app.color.text_primary'))
           }.width('100%').justifyContent(FlexAlign.Center)
@@ -232,27 +232,29 @@ export struct HomeTopicFeed {
     Row({ space: 4 }) {
       Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
         Row({ space: 4 }) {
-          Text(this.selectedCategoryName || '全部分类').fontSize(12).maxLines(1)
+          Text(this.selectedCategoryName || '全部分类').fontSize(12).minFontSize('11vp').maxFontSize(12).maxLines(1)
+            .constraintSize({ maxWidth: 'calc(100% - 13vp)' })
             .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.accent'))
           SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(9).fontColor([$r('app.color.accent')])
-        }
-      }.height(44).constraintSize({ maxWidth: 120 }).padding({ left: 2, right: 6 })
+        }.width('100%').justifyContent(FlexAlign.Center)
+      }.height(44).layoutWeight(1).padding({ left: 2, right: 2 })
         .backgroundColor(Color.Transparent).systemMaterial(uiMaterial.Material.empty).id('home_category_filter')
         .accessibilityText(`筛选分类，${this.selectedCategoryName || '全部分类'}`)
         .onClick((): void => { this.openTaxonomy(false); })
       Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
         Row({ space: 4 }) {
-          Text(this.selectedTag || '全部标签').fontSize(12).maxLines(1)
+          Text(this.selectedTag || '全部标签').fontSize(12).minFontSize('11vp').maxFontSize(12).maxLines(1)
+            .constraintSize({ maxWidth: 'calc(100% - 13vp)' })
             .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.accent'))
           SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(9).fontColor([$r('app.color.accent')])
-        }
-      }.height(44).constraintSize({ maxWidth: 110 }).padding({ left: 2, right: 6 })
+        }.width('100%').justifyContent(FlexAlign.Center)
+      }.height(44).layoutWeight(1).padding({ left: 2, right: 2 })
         .backgroundColor(Color.Transparent).systemMaterial(uiMaterial.Material.empty).id('home_tag_filter')
         .accessibilityText(`筛选标签，${this.selectedTag || '全部标签'}`)
         .onClick((): void => { this.openTaxonomy(true); })
-      Blank()
       Select(this.sortOptions).selected(this.sortIndex).value(this.sortLabels[this.sortIndex])
         .font({ size: 12 }).fontColor($r('app.color.accent')).backgroundColor(Color.Transparent).height(44)
+        .padding({ left: 2, right: 2 }).constraintSize({ maxWidth: '46%' })
         .id('home_sort').onSelect((index: number): void => { this.sortIndex = index; })
     }.width('100%').height(44)
     if (this.filterIndex === 4) {
@@ -279,6 +281,7 @@ export struct HomeTopicFeed {
         Row({ space: 5 }) {
           Image($r('app.media.app_icon')).width(24).height(24).borderRadius(12).accessibilityLevel('no')
           Text('LINUX DO').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.text_primary'))
+            .minFontSize('14vp').maxFontSize(18).maxLines(1).flexShrink(1)
         }.layoutWeight(1).justifyContent(FlexAlign.Center)
         Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
           SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(22).fontColor([$r('app.color.text_primary')])

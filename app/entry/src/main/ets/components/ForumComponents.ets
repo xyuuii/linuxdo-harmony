@@ -49,7 +49,7 @@ export struct TopicRow {
             Text(this.summary.badge).fontSize(11).fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.accent')).backgroundColor($r('app.color.selected_background'))
               .borderRadius(6).padding({ left: 6, right: 6, top: 3, bottom: 3 })
-              .constraintSize({ maxWidth: '36%' }).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: '50%' }).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }.width('100%').alignItems(VerticalAlign.Top)
         if (this.excerpt.length > 0) {
@@ -67,6 +67,7 @@ export struct TopicRow {
           }
           Row({ space: 4 }) {
             Text(this.summary.metadata).fontSize(12).fontColor($r('app.color.text_secondary'))
+              .minFontSize('12vp').maxFontSize(12)
               .flexShrink(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             if (this.summary.otherTags > 0) {
               Text(`+${this.summary.otherTags}`).fontSize(11).fontWeight(FontWeight.Medium)
@@ -76,10 +77,11 @@ export struct TopicRow {
           Row({ space: 4 }) {
             SymbolGlyph($r('sys.symbol.message')).fontSize(12).fontColor([$r('app.color.text_secondary')])
             Text(formatCount(this.item.topic.replyCount)).fontSize(12).fontColor($r('app.color.text_secondary'))
+              .constraintSize({ maxWidth: 52 }).minFontSize('11vp').maxFontSize(12).maxLines(1)
           }
           Text(compactTopicTime(this.item.topic.lastPostedAt || this.item.topic.createdAt))
             .fontSize(12).fontColor($r('app.color.text_secondary')).textAlign(TextAlign.End)
-            .constraintSize({ minWidth: 34 })
+            .constraintSize({ minWidth: 34, maxWidth: 48 }).minFontSize('11vp').maxFontSize(12).maxLines(1)
         }.width('100%')
       }.width('100%').padding({ left: 3, right: 3, top: this.compact ? 8 : 13, bottom: this.compact ? 8 : 13 })
         .alignItems(HorizontalAlign.Start).border({ width: { bottom: 0.5 }, color: $r('app.color.divider') })

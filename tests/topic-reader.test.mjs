@@ -915,3 +915,85 @@ test('author index fails closed when there is no primary author or a stale, busy
   assert.equal(page.pendingNumber, 0);
   assert.deepEqual(reads, []);
 });
+
+async function openPinnedReader(floors, stream = floors) {
+  const rt = readerRuntime();
+  const { page, api, layout, productionReload } = rt;
+  const { pins, values } = localPins();
+  await pins.load(7);
+  await pins.setPinned(7, { id: 100, floor: 23, title: '追更' }, true);
+  const opened = [];
+  let loading;
+  api.fetchTopic = async (id, number) => {
+    opened.push(number);
+    return { id, title: '追更', postStream: { stream, posts: floors.map(i => imagePost(i, 'mock')) } };
+  };
+  page.reload = number => { loading = productionReload(number); return loading; };
+  const settle = async () => { await loading; layout(); await pins.load(rt.session.user?.id ?? 0); };
+  Object.assign(page, { topicId: 100, pins, postNumber: 23, foreground: true });
+  page.showFromNavigation();
+  await settle();
+  return { ...rt, pins, values, opened, settle };
+}
+
+test('returning from a profile or refreshing the same session preserves an unresolved pinned floor', async () => {
+  const { page, pins, opened, settle, session } = await openPinnedReader([1, 21, 24]);
+  assert.equal(page.pendingNumber, 23);
+  page.hideFromNavigation();
+  page.showFromNavigation();
+  await settle();
+  session.revision++;
+  page.accountChanged();
+  await settle();
+  page.hideFromNavigation();
+  await pins.load(7);
+  assert.deepEqual(opened, [23, 23, 23]);
+  assert.equal(pins.find(7, 100).floor, 23);
+});
+
+test('switching accounts resumes the new owner’s pin in visible and hidden readers, including guest fallback', async () => {
+  for (const hidden of [false, true]) {
+    const { page, session, pins, values, opened, settle } = await openPinnedReader([1, 4, 23]);
+    values.set('pins_8', JSON.stringify([{ id: 100, floor: 4, title: '追更' }]));
+    if (hidden) page.hideFromNavigation();
+    session.user = { id: 8 };
+    session.revision++;
+    page.accountChanged();
+    if (hidden) page.showFromNavigation();
+    await settle();
+    assert.equal(page.currentNumber, 4);
+    page.hideFromNavigation();
+    await pins.load(8);
+    assert.equal(pins.find(8, 100).floor, 4);
+    assert.equal(JSON.parse(values.get('pins_7'))[0].floor, 23);
+    session.user = undefined;
+    session.revision++;
+    page.accountChanged();
+    page.showFromNavigation();
+    await settle();
+    assert.deepEqual(opened, [23, 4, 1]);
+    assert.equal(page.currentNumber, 1);
+    assert.deepEqual(pins.entries, []);
+  }
+});
+
+test('leaving a deleted target by scrolling unlocks pagination and end detection without hiding other errors', async () => {
+  const { page, pins, api } = await openPinnedReader([1, 21, 24], [1, 21, 24, 25]);
+  assert.match(page.error, /第 23 楼/);
+  page.nativeIndexChanged(0, 4, 3);
+  page.readScroll(12, ScrollState.Scroll, ScrollSource.DRAG);
+  page.settleReaderScroll();
+  await pins.load(7);
+  assert.equal(pins.find(7, 100).floor, 21);
+  assert.equal(page.error, '');
+  assert.deepEqual(page.nextIds, [25]);
+  api.fetchPosts = async () => [imagePost(25, 'mock')];
+  await page.loadSlice(false);
+  assert.deepEqual(page.nextIds, []);
+  assert.equal(page.topicEnded, true);
+  page.pendingNumber = 23;
+  page.error = 'unrelated error';
+  page.nativeIndexChanged(0, 4, 3);
+  page.readScroll(12, ScrollState.Scroll, ScrollSource.DRAG);
+  assert.equal(page.error, 'unrelated error');
+});

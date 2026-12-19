@@ -165,6 +165,7 @@ export class ForumApi {
   private nextRequestAt: number = 0;
   private readonly requestQueue: RequestSlot[] = [];
   private slotTimer: number = -1;
+  private slotGranted: boolean = false;
   private browserTransport: BrowserRequestTransport | undefined = undefined;
   private browserMediaTransport: BrowserMediaTransport | undefined = undefined;
   private browserCookTransport: BrowserCookTransport | undefined = undefined;
@@ -336,7 +337,7 @@ export class ForumApi {
   // Only actual grants consume the one-second interval. A cancelled filter or
   // prefetch releases its queue position immediately, including for later arrivals.
   private pumpRequestQueue(): void {
-    if (this.slotTimer !== -1 || this.requestQueue.length === 0 || this.recoveryTask !== undefined) { return; }
+    if (this.slotGranted || this.slotTimer !== -1 || this.requestQueue.length === 0 || this.recoveryTask !== undefined) { return; }
     const delay: number = this.nextRequestAt - Date.now();
     if (delay > 0) {
       this.slotTimer = setTimeout((): void => {
@@ -347,16 +348,15 @@ export class ForumApi {
     }
     const slot: RequestSlot | undefined = this.requestQueue.shift();
     if (slot !== undefined) {
-      this.nextRequestAt = Date.now() + 1000;
+      this.slotGranted = true;
       slot.grant();
-      this.pumpRequestQueue();
     }
   }
 
   private waitForSlot(cancellation: RequestCancellation, path: string = ''): Promise<void> {
     if (cancellation.isCancelled) { return Promise.reject(cancelledError()); }
     return new Promise<void>((resolve: () => void, reject: (reason: ForumApiError) => void): void => {
-      const startup: boolean = this.sessionGeneration === 0 && this.nextRequestAt === 0;
+      const startup: boolean = !this.slotGranted && this.sessionGeneration === 0 && this.nextRequestAt === 0;
       const slot: RequestSlot = {
         startupSession: startup && path === '/session/current.json',
         grant: (): void => { cancellation.offCancel(cancel); resolve(); }
@@ -530,13 +530,25 @@ export class ForumApi {
     const cancel: () => void = (): void => cancellation.cancel();
     spec.cancellation = cancellation;
     this.activeRequests.add(cancel);
-    try {
+    let recoveredBeforeRequest: number = this.recoveryVersion;
+    const dispatch = async (): Promise<string> => {
       await this.waitForSlot(cancellation, spec.path);
-      if (this.recoveryTask !== undefined) { await this.waitForRecovery(this.recoveryTask, cancellation); }
-      this.ensureSessionGeneration(generation);
-      if (cancellation.isCancelled) { throw cancelledError(); }
-      const recoveredBeforeRequest: number = this.recoveryVersion;
-      try { return await this.sendRequest(spec, generation, cancellation); }
+      try {
+        // Recovery can start in the gap between granting the slot and resuming
+        // this caller. Keep the queue head reserved until transport starts.
+        while (this.recoveryTask !== undefined) { await this.waitForRecovery(this.recoveryTask, cancellation); }
+        this.ensureSessionGeneration(generation);
+        if (cancellation.isCancelled) { throw cancelledError(); }
+        recoveredBeforeRequest = this.recoveryVersion;
+        this.nextRequestAt = Date.now() + 1000;
+        return this.sendRequest(spec, generation, cancellation);
+      } finally {
+        this.slotGranted = false;
+        this.pumpRequestQueue();
+      }
+    };
+    try {
+      try { return await dispatch(); }
       catch (error) {
         if (!(error instanceof ForumApiError)) {
           const reading: boolean = spec.method === http.RequestMethod.GET;
@@ -555,11 +567,8 @@ export class ForumApi {
         if ((!this.browserTransportEnabled || this.recoveryVersion === recoveredBeforeRequest) &&
           !await this.recoverReadSession(cancellation)) { throw error; }
         this.ensureSessionGeneration(generation);
-        await this.waitForSlot(cancellation);
-        this.ensureSessionGeneration(generation);
-        if (cancellation.isCancelled) { throw cancelledError(); }
         // Exactly one replay, using the verified browser context. No recursive retries.
-        return await this.sendRequest(spec, generation, cancellation);
+        return await dispatch();
       }
     } finally { this.activeRequests.delete(cancel); }
   }

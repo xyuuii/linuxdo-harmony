@@ -168,3 +168,40 @@ test('browser recovery does not consume queued slots or dispatch all waiting req
   assert.deepEqual(calls, [[latest, 3200], ['/emojis.json', 4200], ['/fixture', 5200]]);
   await Promise.all(waiting);
 });
+
+test('recovery between slot grant and dispatch preserves FIFO and spacing for cold startup', async () => {
+  const { api, calls, advance, token } = runtime();
+  let complete;
+  api.registerBrowserRecovery(() => new Promise(resolve => { complete = resolve; }));
+  const feed = api.get(latest);
+  const restoring = api.recoverReadSession(token());
+  const currentUser = api.get(session);
+  await advance(3200);
+  assert.deepEqual(calls, []);
+  complete(true);
+  await restoring;
+  await advance(999);
+  assert.deepEqual(calls, [[latest, 3200]]);
+  await advance(1);
+  await Promise.all([feed, currentUser]);
+  assert.deepEqual(calls, [[latest, 3200], [session, 4200]]);
+});
+
+test('cancelling a reserved reader during recovery releases its slot without delaying the next account check', async () => {
+  const { api, calls, advance, token, cancelled, timers } = runtime();
+  let complete;
+  api.registerBrowserRecovery(() => new Promise(resolve => { complete = resolve; }));
+  const reader = token();
+  const dropped = assert.rejects(api.get(latest, reader), cancelled);
+  const restoring = api.recoverReadSession(token());
+  const currentUser = api.get(session);
+  await advance(100);
+  reader.cancel();
+  await dropped;
+  complete(true);
+  await restoring;
+  await advance(0);
+  await currentUser;
+  assert.deepEqual(calls, [[session, 100]]);
+  assert.equal(timers.size, 0);
+});

@@ -577,6 +577,7 @@ export struct TopicPage {
   private readonly scrollPolicy: TopicScrollPolicy = new TopicScrollPolicy();
   private pictureScrollOffset: number = 0;
   private pendingNumber: number = 0;
+  private restoreOwnerPin: boolean = false;
   private preserveRequestedFloor: boolean = false;
   private viewportAnchorNumber: number = 0;
   private generation: number = 0;
@@ -786,6 +787,7 @@ export struct TopicPage {
       if (this.loading || this.writeBusy) { return; }
       const refresh: boolean = this.reloadSignal !== this.handledReloadSignal;
       if (!refresh && this.postNumber === this.lastInputNumber) { return; }
+      this.restoreOwnerPin = false;
       this.lastInputNumber = this.postNumber;
       if (refresh) {
         this.handledReloadSignal = this.reloadSignal;
@@ -797,7 +799,16 @@ export struct TopicPage {
   @Monitor('session.revision')
   accountChanged(): void {
     this.showTopicOptions = false;
-    void this.pins?.load(this.session.user?.id ?? 0);
+    const owner: number = this.session.user?.id ?? 0;
+    void this.pins?.load(owner);
+    if (this.topic !== undefined && owner !== this.topicOwnerId) {
+      // A retained destination can outlive login. Never seed the new owner's
+      // local pin with the previous reader's floor, even when currently hidden.
+      this.restoreOwnerPin = true;
+      this.currentNumber = 1;
+      this.pendingNumber = 0;
+      this.highlightedId = 0;
+    }
     this.resetReadingIdentity();
     this.quoteRequest?.cancel(); this.quoteRequest = undefined; this.showFlag = false; this.flagTarget = undefined;
     this.showHistory = false; this.historyTarget = undefined;
@@ -827,7 +838,7 @@ export struct TopicPage {
     this.loading = false;
     this.refreshing = false;
     this.rebuild();
-    if (!this.hidden && this.entered) { this.reload(this.currentNumber); }
+    if (!this.hidden && this.entered) { this.reload(this.pendingNumber || this.currentNumber); }
   }
 
   private signedIn(): boolean {
@@ -905,6 +916,17 @@ export struct TopicPage {
     this.toolbarExpanded = true;
   }
 
+  private missingFloorMessage(number: number): string {
+    return `第 ${number} 楼未包含在返回内容中，可能已删除或无权访问。`;
+  }
+
+  private releasePendingFloor(): void {
+    if (this.pendingNumber > 0 && this.error === this.missingFloorMessage(this.pendingNumber)) {
+      this.error = '';
+    }
+    this.pendingNumber = 0;
+  }
+
   private readScroll(offset: number, state: ScrollState, source: ScrollSource): void {
     const blocked: boolean = this.hidden || this.showPicture || this.showJump || this.readerCovered || this.showTopicOptions ||
       this.sharingPanelOpen || this.showFlag || this.showHistory || this.loading || this.refreshing;
@@ -914,7 +936,7 @@ export struct TopicPage {
       // A deleted target must not freeze progress after the reader deliberately scrolls away.
       if (this.pendingNumber > 0 && this.viewportAnchorNumber > 0 &&
         !this.posts.some((post: Post): boolean => post.postNumber === this.pendingNumber)) {
-        this.pendingNumber = 0;
+        this.releasePendingFloor();
       }
       this.preserveRequestedFloor = false;
       this.applyViewportReadingAnchor();
@@ -959,7 +981,7 @@ export struct TopicPage {
       this.currentNumber = 1;
       this.preserveRequestedFloor = true;
       this.highlightedId = 0;
-      this.pendingNumber = 0;
+      this.releasePendingFloor();
       if (this.appearance.reduceMotion) { this.scroller.scrollEdge(Edge.Top); }
       else { this.scroller.scrollEdge(Edge.Top, { velocity: 1200 }); }
     }
@@ -1022,6 +1044,7 @@ export struct TopicPage {
     }
     this.expanded = Array.from(new Set<number>(this.expanded.concat(ancestors)));
     this.collapsed = this.collapsed.filter((id: number): boolean => !ancestors.includes(id));
+    this.releasePendingFloor();
     this.pendingNumber = number;
     this.rebuild();
   }
@@ -1034,7 +1057,7 @@ export struct TopicPage {
       this.currentNumber = this.pendingNumber;
       this.preserveRequestedFloor = true;
       this.highlightedId = this.rows[index].post.id;
-      this.pendingNumber = 0;
+      this.releasePendingFloor();
       this.scroller.scrollToIndex(firstPost ? 0 : index + 2, false, ScrollAlign.START);
     }
   }
@@ -1065,8 +1088,14 @@ export struct TopicPage {
     this.loading = true;
     this.error = '';
     try {
+      if (this.restoreOwnerPin) {
+        await this.pins?.load(owner);
+        if (request !== this.generation || this.hidden || (this.session.user?.id || 0) !== owner) { return; }
+        number = this.pins?.find(owner, this.topicId)?.floor ?? 1;
+      }
       const detail: TopicDetail = await forumApi.fetchTopic(this.topicId, number);
       if (request !== this.generation || this.hidden || (this.session.user?.id || 0) !== owner) { return; }
+      this.restoreOwnerPin = false;
       this.topic = detail;
       this.topicBookmarkId = detail.topicBookmarkId ?? 0;
       this.topicCategory = undefined;
@@ -1090,7 +1119,7 @@ export struct TopicPage {
       }
       this.reveal(number);
       if (this.posts.length > 0 && !this.posts.some((post: Post): boolean => post.postNumber === number)) {
-        this.error = `第 ${number} 楼未包含在返回内容中，可能已删除或无权访问。`;
+        this.error = this.missingFloorMessage(number);
       }
     } catch (error) {
       if (request === this.generation && !this.hidden) { this.error = failureMessage(error); }
@@ -1538,13 +1567,22 @@ export struct TopicPage {
 
   @Builder
   jumpSheet() {
+    Column() {
+      // Keep scrollable controls below the system close button, even with enlarged text.
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center }) {
+        Text('楼层导航').fontSize(21).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+          .constraintSize({ minHeight: 24 }).margin({ right: 8 })
+        Text(`${this.visibleFloor} / ${this.totalFloors}`).fontSize(14).fontColor($r('app.color.text_secondary'))
+          .accessibilityText(`当前第 ${this.visibleFloor} 楼，共 ${this.totalFloors} 楼`)
+      }.width('100%').padding({ left: 22, right: 64, top: 22, bottom: 14 })
+      this.jumpBody()
+    }.width('100%').height('100%')
+  }
+
+  @Builder
+  jumpBody() {
     Scroll() {
       Column({ space: 14 }) {
-        Row() {
-          Text('楼层导航').fontSize(21).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary')).layoutWeight(1)
-          Text(`${this.visibleFloor} / ${this.totalFloors}`).fontSize(14).fontColor($r('app.color.text_secondary'))
-            .accessibilityText(`当前第 ${this.visibleFloor} 楼，共 ${this.totalFloors} 楼`)
-        }.width('100%')
         Row({ space: 10 }) {
           TextInput({ text: this.jumpInput, placeholder: '输入楼层号' }).type(InputType.Number)
             .height(48).layoutWeight(1).id('jump_input').accessibilityText('目标楼层')
@@ -1563,11 +1601,14 @@ export struct TopicPage {
             .onClick(() => { this.showJump = false; this.tail(); })
         }.width('100%')
         if (this.authorReplies.length > 0) {
-          Row({ space: 8 }) {
-            Text('楼主回复').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+          Column({ space: 4 }) {
+            Row({ space: 8 }) {
+              Text('楼主回复').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+                .layoutWeight(1)
+              Text(`已加载 ${this.authorReplies.length} 条`).fontSize(12).fontColor($r('app.color.text_secondary'))
+            }.width('100%')
             Text(`@${this.originalAuthor}`).fontSize(13).fontColor($r('app.color.text_secondary'))
-              .maxLines(1).layoutWeight(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(`已加载 ${this.authorReplies.length} 条`).fontSize(12).fontColor($r('app.color.text_secondary'))
+              .maxLines(1).width('100%').textOverflow({ overflow: TextOverflow.Ellipsis })
           }.width('100%')
           Column() {
             ForEach(this.authorReplies, (entry: AuthorReply) => {
@@ -1592,8 +1633,8 @@ export struct TopicPage {
           Button('收起阅读工具栏', { buttonStyle: ButtonStyleMode.TEXTUAL }).width('100%').height(44)
             .id('topic_toolbar_collapse').onClick((): void => { this.toggleReaderTools(); })
         }
-      }.width('100%').padding(22).alignItems(HorizontalAlign.Start)
-    }.width('100%').height('100%').align(Alignment.Top)
+      }.width('100%').padding({ left: 22, right: 22, bottom: 22 }).alignItems(HorizontalAlign.Start)
+    }.width('100%').layoutWeight(1).align(Alignment.Top)
   }
 
   @Builder
@@ -1810,7 +1851,7 @@ export struct TopicPage {
                   Text(this.error).fontSize(14).fontColor($r('app.color.text_primary')).width('100%')
                   Row({ space: 10 }) {
                     Button('重试', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(40)
-                      .enabled(!this.loading && !this.writeBusy).onClick(() => { this.reload(this.currentNumber); })
+                      .enabled(!this.loading && !this.writeBusy).onClick(() => { this.reload(this.pendingNumber || this.currentNumber); })
                     Button('登录 / 完成验证', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(40).onClick(this.onLogin)
                   }.width('100%')
                 }.padding(16).backgroundColor($r('app.color.selected_background')).width('100%')
@@ -1911,7 +1952,7 @@ export struct TopicPage {
             })
             .onReachEnd(() => { if (this.entered && !this.showPicture && !this.error) { this.loadSlice(false); } })
         }.height('100%')
-          .layoutWeight(1).onRefreshing(() => { this.reload(this.currentNumber); })
+          .layoutWeight(1).onRefreshing(() => { this.reload(this.pendingNumber || this.currentNumber); })
       }.width('100%').height('100%')
       if (!this.showPicture) {
         this.readerHeader()
@@ -1942,8 +1983,10 @@ export struct TopicPage {
         this.hidden = false;
         void this.pins?.load(this.session.user?.id ?? 0);
         this.loading = false;
-        const number: number = !this.entered || this.postNumber !== this.lastInputNumber ||
-          this.reloadSignal !== this.handledReloadSignal ? this.postNumber : this.currentNumber;
+        const newTarget: boolean = !this.entered || this.postNumber !== this.lastInputNumber ||
+          this.reloadSignal !== this.handledReloadSignal;
+        if (newTarget) { this.restoreOwnerPin = false; }
+        const number: number = newTarget ? this.postNumber : this.pendingNumber || this.currentNumber;
         this.lastInputNumber = this.postNumber;
         this.handledReloadSignal = this.reloadSignal;
         this.entered = true;
