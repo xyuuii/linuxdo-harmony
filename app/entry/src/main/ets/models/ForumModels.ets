@@ -19,6 +19,7 @@ export interface Topic {
   tags: string[];
   lastPosterUsername: string;
   posters: Poster[];
+  unreadPosts?: number;
   lastReadPostNumber?: number;
   highestPostNumber?: number;
 }

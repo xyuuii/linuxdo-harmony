@@ -1528,3 +1528,34 @@ test('reading timing failed or unknown writes are not recovered or replayed', as
     assert.equal(recoveries, 0); assert.equal(api.readTimingRequests.size, 0);
   }
 });
+
+test('unread count accepts only nonnegative safe server numbers and preserves an explicit zero', () => {
+  const { wire } = runtime();
+  const topic = extra => wire.topicFromWire({ id: 8, title: '进度', ...extra });
+  assert.equal(topic({ unread_posts: 3 }).unreadPosts, 3);
+  assert.equal(topic({ unread: 2 }).unreadPosts, 2);
+  assert.equal(topic({ unread_posts: 0, unread: 9 }).unreadPosts, 0);
+  for (const invalid of [-1, 1.5, '2', NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(topic({ unread_posts: invalid }).unreadPosts, undefined);
+  }
+  assert.equal(topic({ posts_count: 21, highest_post_number: 33, last_read_post_number: 14 }).unreadPosts, undefined);
+});
+
+test('connection: a native timeout is distinguished from a disconnected network in the user-facing result',async()=>{
+  for (const code of [2300028,2300007]) {
+    const rt=runtime(async()=>{throw {code};});
+    await assert.rejects(rt.api.forumApi.fetchTopic(42,7),error=>
+      error.kind===(code===2300028?rt.api.ForumErrorKind.Timeout:rt.api.ForumErrorKind.Network) &&
+      /超时/.test(error.message)===(code===2300028));
+    assert.equal(rt.nativeCalls.length,1);
+  }
+});
+
+test('connection: numeric retry-after is surfaced without replaying the rate-limited request',async()=>{
+  for(const value of ['60','-3','bad','0']) {
+    const rt=runtime({responseCode:429,header:{'Retry-After':value},cookies:'',result:'{}'});
+    await assert.rejects(rt.api.forumApi.fetchTopic(42,7),error=>
+      error.kind===rt.api.ForumErrorKind.RateLimited && /60 秒/.test(error.message)===(value==='60'));
+    assert.equal(rt.nativeCalls.length,1);
+  }
+});

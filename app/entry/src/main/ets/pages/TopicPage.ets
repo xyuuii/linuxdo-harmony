@@ -1,8 +1,11 @@
+import { TOPIC_COLUMN_WIDTH } from '../services/ReadingPreferences';
+import { parseTopicLink, TopicLink } from '../services/TopicLink';
+import { TopicPin, TopicPins } from '../services/TopicPins';
 import { ReaderGlassSurface } from '../components/ReaderGlassSurface';
 import { MaterialBarHost } from '../components/MaterialBarHost';
 import { BoostBubble } from '../components/BoostBubble';
 import { common } from '@kit.AbilityKit';
-import { window, curves, uiMaterial } from '@kit.ArkUI';
+import { window, curves, uiMaterial, LengthMetrics } from '@kit.ArkUI';
 import { http } from '@kit.NetworkKit';
 import { webview } from '@kit.ArkWeb';
 import { fileIo, picker } from '@kit.CoreFileKit';
@@ -16,7 +19,7 @@ import { RichPostContent, postContentUrl, parsePostContent, PostBlock } from '..
 import { ForumAvatar } from '../components/ForumComponents';
 import { ForumImageViewer } from '../components/ForumImageViewer';
 import { NativeForumImage } from '../components/NativeForumImage';
-import { relativeTime } from '../services/ForumPresentation';
+import { relativeTime, plainText } from '../services/ForumPresentation';
 import { TopicScrollPolicy, endPullProgress, canShowTopicEnd } from '../services/TopicScrollPolicy';
 import { copyPostLink, sharePostLink } from '../services/PostSharing';
 import { TopicNotificationOptions } from '../components/TopicNotificationOptions';
@@ -37,6 +40,22 @@ export interface TopicTreeRow {
 }
 
 interface TreeNode { post: Post; depth: number; }
+interface AuthorReply { id: number; number: number; text: string; }
+
+function sameAuthor(username: string, author: string): boolean {
+  return !!username && !!author && username.toLowerCase() === author.toLowerCase();
+}
+
+/** Use the loaded post bodies, including replies hidden inside a collapsed branch. */
+function authorReplyIndex(posts: Post[], author: string): AuthorReply[] {
+  return posts.filter((post: Post): boolean => post.postNumber > 1 && sameAuthor(post.username, author))
+    .sort((a: Post, b: Post): number => a.postNumber - b.postNumber)
+    .map((post: Post): AuthorReply => {
+      const body: string = post.cooked.replace(/<aside\b[^>]*>[\s\S]*?<\/aside>/gi, '');
+      const summary: string = plainText(body).slice(0, 100);
+      return { id: post.id, number: post.postNumber, text: summary || (/<img\b/i.test(body) ? '图片' : '查看回复') };
+    });
+}
 
 function parentNumber(post: Post): number {
   if (post.replyToPostNumber > 1) { return post.replyToPostNumber; }
@@ -166,8 +185,6 @@ function postWithBookmark(post: Post, bookmarkId: number): Post {
   return updated;
 }
 
-interface TopicLink { id: number; number: number; }
-
 const POST_ATTACHMENT_EXTENSIONS: string[] = ['zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'bz2', 'xz',
   'apk', 'apks', 'xapk', 'ipa', 'exe', 'msi', 'dmg', 'pkg', 'deb', 'rpm', 'pdf', 'doc', 'docx',
   'xls', 'xlsx', 'ppt', 'pptx', 'csv', 'txt', 'json', 'xml', 'yaml', 'yml', 'toml', 'ini', 'conf',
@@ -179,21 +196,6 @@ export function isPostAttachmentUrl(url: string): boolean {
   if (POST_ATTACHMENT_EXTENSIONS.includes(extension)) { return true; }
   return /\/uploads\/(?:short-url|default)\//.test(path) &&
     !['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif', 'heic'].includes(extension);
-}
-
-export function parseTopicLink(url: string): TopicLink | undefined {
-  const match: RegExpExecArray | null = /^https:\/\/(?:www\.)?linux\.do(?::443)?(\/[^?#]*)/i.exec(url);
-  if (match === null) { return undefined; }
-  const parts: string[] = match[1].split('/').filter((part: string): boolean => part.length > 0);
-  if (parts[0] !== 't' || parts.length < 2) { return undefined; }
-  const first: number = Number(parts[1]);
-  if (Number.isInteger(first) && first > 0) {
-    const number: number = parts.length > 2 ? Number(parts[2]) : 1;
-    return { id: first, number: Number.isInteger(number) && number > 0 ? number : 1 };
-  }
-  const id: number = parts.length > 2 ? Number(parts[2]) : 0;
-  const number: number = parts.length > 3 ? Number(parts[3]) : 1;
-  return Number.isInteger(id) && id > 0 ? { id: id, number: Number.isInteger(number) && number > 0 ? number : 1 } : undefined;
 }
 
 @ComponentV2
@@ -245,7 +247,7 @@ struct TopicPostCard {
   }
 
   @Computed
-  get isAuthor(): boolean { return this.post.username.length > 0 && this.post.username === this.authorUsername; }
+  get isAuthor(): boolean { return sameAuthor(this.post.username, this.authorUsername); }
 
   @Computed
   get postDisplayName(): string { return this.post.displayName?.trim() || this.post.username; }
@@ -399,13 +401,16 @@ struct TopicPostCard {
               .textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
               .onClick((): void => { if (this.post.username) { this.onOpenUser(this.post.username); } })
             if (this.isAuthor) {
-              Text('楼主').fontSize(10).fontColor($r('app.color.accent')).padding({ left: 4, right: 4, top: 2, bottom: 2 })
+              Text('楼主').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+                .padding({ left: 5, right: 5, top: 2, bottom: 2 }).flexShrink(0)
                 .backgroundColor($r('app.color.selected_background')).borderRadius(4)
             }
           }.width('100%')
-          Text(`@${this.post.username}`).fontSize(this.compact ? 11 : 12).lineHeight(this.compact ? 14 : 16)
-            .fontColor($r('app.color.text_secondary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            .onClick((): void => { if (this.post.username) { this.onOpenUser(this.post.username); } })
+          if (this.post.username && !sameAuthor(this.postDisplayName, this.post.username)) {
+            Text(`@${this.post.username}`).fontSize(this.compact ? 11 : 12).lineHeight(this.compact ? 14 : 16)
+              .fontColor($r('app.color.text_secondary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .onClick((): void => { this.onOpenUser(this.post.username); })
+          }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         Column({ space: 3 }) {
           Text(dateLabel(this.post.createdAt)).fontSize(11).lineHeight(14).fontColor($r('app.color.text_secondary'))
@@ -511,8 +516,11 @@ struct TopicPostCard {
 
 @ComponentV2
 export struct TopicPage {
+  @Param pins: TopicPins | undefined = undefined;
   @Param topicId: number = 0;
   @Param postNumber: number = 1;
+  @Event onNoticeViewed: (topicId: number, floor: number) => void = (): void => {};
+  private failedInitialFloor: number = 0;
   @Param reloadSignal: number = 0;
   @Param topInset: number = 0;
   @Param bottomInset: number = 0;
@@ -540,6 +548,7 @@ export struct TopicPage {
   @Local refreshing: boolean = false;
   @Local writeBusy: boolean = false;
   @Local error: string = '';
+  @Local detailPlainError: string = '';
   @Local expanded: number[] = [];
   @Local collapsed: number[] = [];
   @Local completedReplies: number[] = [];
@@ -571,9 +580,18 @@ export struct TopicPage {
   private endHintTimer: number = 0;
   private readonly scrollPolicy: TopicScrollPolicy = new TopicScrollPolicy();
   private pictureScrollOffset: number = 0;
+  private picturePostId: number = 0;
+  private pictureRect: RectResult | undefined = undefined;
+  private pictureCenter: number = 0;
+  private readerCenter: number = 0;
+  private pictureRestoreRevision: number = 0;
   private pendingNumber: number = 0;
+  private floorLayoutRevision: number = 0;
+  private replyAlignmentIndex: number = -1;
+  private restoreOwnerPin: boolean = false;
   private preserveRequestedFloor: boolean = false;
   private viewportAnchorNumber: number = 0;
+  private settledFloor: number = 0;
   private generation: number = 0;
   private entered: boolean = false;
   private lastInputNumber: number = 1;
@@ -583,6 +601,11 @@ export struct TopicPage {
   private topicOwnerId: number = 0;
   private reactionEmojiOwnerId: number = 0;
   private reactionEmojiGeneration: number = -1;
+  private readonly replyRequests: Set<RequestCancellation> = new Set<RequestCancellation>();
+  private detailRequest: RequestCancellation | undefined = undefined;
+  private openingFloor: number = 0;
+  private openingOwner: number = -1;
+  private openingSession: number = -1;
   private writeRequest: RequestCancellation | undefined = undefined;
   private readonly source: TopicRowsSource = new TopicRowsSource();
   private readonly scroller: Scroller = new Scroller();
@@ -590,6 +613,7 @@ export struct TopicPage {
   private readTimer: number = 0;
   private readRequest: RequestCancellation | undefined = undefined;
   private quoteRequest: RequestCancellation | undefined = undefined;
+  private activeShareDismiss: (() => void) | undefined = undefined;
   private readFinalizing: boolean = false;
   private readOwnerId: number = 0;
   private readSessionGeneration: number = -1;
@@ -606,9 +630,48 @@ export struct TopicPage {
 
   @Monitor('foreground', 'readerCovered', 'showPicture', 'showJump', 'showTopicOptions', 'sharingPanelOpen', 'showFlag', 'showHistory', 'loading')
   readingVisibilityChanged(): void {
+    if (!this.foreground) { this.savePinnedFloor(); }
+    this.confirmNotice();
     this.syncReadingContext();
     if (this.foreground && !this.hidden && this.entered) { this.startReadingTimer(); }
     else if (this.readTimer !== 0) { clearInterval(this.readTimer); this.readTimer = 0; }
+  }
+
+  @Computed
+  get pinned(): boolean { return this.pins?.find(this.session.user?.id ?? 0, this.topicId) !== undefined; }
+
+  private currentPin(): TopicPin | undefined {
+    if (this.topic === undefined || this.topic.id !== this.topicId || this.hidden || this.pendingNumber > 0 ||
+      this.session.loading || !!this.session.lastError ||
+      this.topicOwnerId !== (this.session.user?.id ?? 0) ||
+      !this.rows.some((row: TopicTreeRow): boolean => row.post.postNumber === this.currentNumber)) { return undefined; }
+    return { id: this.topicId, title: this.topic.title, floor: this.currentNumber };
+  }
+
+  private savePinnedFloor(): void {
+    const pins: TopicPins | undefined = this.pins;
+    if (pins === undefined || pins.ownerId !== this.topicOwnerId || (pins.ready && !this.pinned)) { return; }
+    const pin: TopicPin | undefined = this.currentPin();
+    if (pin !== undefined) { void pins.rememberFloor(this.topicOwnerId, pin); }
+  }
+
+  private async togglePin(): Promise<void> {
+    const owner: number = this.session.user?.id ?? 0;
+    const pins: TopicPins | undefined = this.pins;
+    if (pins === undefined || pins.busy || this.hidden || this.topicOwnerId !== owner) { return; }
+    if (!pins.ready || pins.ownerId !== owner) { await pins.load(owner); return; }
+    const existing: TopicPin | undefined = pins.find(owner, this.topicId);
+    const pin: TopicPin | undefined = existing ?? this.currentPin();
+    if (pin === undefined) {
+      try {
+        this.getUIContext().getPromptAction().showToast({
+          message: this.session.loading || this.session.lastError ? '请先确认登录状态' : '请先定位到可阅读的楼层' });
+      } catch { /* The destination may have closed. */ }
+      return;
+    }
+    await pins.setPinned(owner, pin, existing === undefined);
+    if (this.hidden || owner !== (this.session.user?.id ?? 0) || pins.ownerId !== owner) { return; }
+    if (!pins.error) { this.showTopicOptions = false; }
   }
 
   private syncReadingContext(): void {
@@ -660,10 +723,18 @@ export struct TopicPage {
     }
   }
 
+  private confirmNotice(): void {
+    if (!this.foreground || this.postNumber !== this.currentNumber || this.pendingNumber > 0 ||
+      !this.visibleReadPosts.has(this.postNumber) || this.topic?.id !== this.topicId || !this.readingViewportActive()) { return; }
+    this.onNoticeViewed(this.topicId, this.postNumber);
+  }
+
   private postVisibilityChanged(postNumber: number, visible: boolean): void {
+    if (visible && postNumber === this.currentNumber) { this.alignRevealedReply(); }
     this.syncReadingContext();
     if (visible) { this.visibleReadPosts.add(postNumber); } else { this.visibleReadPosts.delete(postNumber); }
     this.readTracker?.setPostVisible(postNumber, visible, Date.now());
+    if (visible && postNumber === this.postNumber) { this.confirmNotice(); }
   }
 
   private resetReadingIdentity(): void {
@@ -674,6 +745,22 @@ export struct TopicPage {
 
   @Computed
   get originalAuthor(): string { return this.posts.find((post: Post): boolean => post.postNumber === 1)?.username || ''; }
+
+  @Computed
+  get authorReplies(): AuthorReply[] {
+    if (!this.showJump || !this.originalAuthor || this.topicOwnerId !== (this.session.user?.id || 0)) { return []; }
+    return authorReplyIndex(this.posts, this.originalAuthor);
+  }
+
+  private locateAuthorReply(id: number): void {
+    if (this.hidden || !this.showJump || this.loading || this.writeBusy) { return; }
+    const target: AuthorReply | undefined = this.authorReplies.find((entry: AuthorReply): boolean => entry.id === id);
+    if (target === undefined) { return; }
+    this.showJump = false;
+    this.resetReaderControls();
+    // Never use the remote jump fallback for this local index.
+    this.reveal(target.number);
+  }
 
   @Computed
   get totalFloors(): number {
@@ -699,11 +786,15 @@ export struct TopicPage {
   @Monitor('showPicture')
   pictureVisibilityChanged(): void {
     const visible: boolean = this.showPicture;
+    const revision: number = ++this.pictureRestoreRevision;
     if (!visible) {
+      const generation: number = this.generation;
+      const owner: number = this.session.user?.id || 0;
       setTimeout((): void => {
-        if (!this.showPicture && !this.hidden) {
-          this.scroller.scrollTo({ xOffset: 0, yOffset: this.pictureScrollOffset, animation: false });
-        }
+        if (revision !== this.pictureRestoreRevision || generation !== this.generation ||
+          owner !== (this.session.user?.id || 0) || this.hidden || !this.foreground || this.showPicture ||
+          this.readerCovered || this.pendingNumber > 0 || this.loading) { return; }
+        this.restorePicturePosition();
       }, 30);
     }
     try {
@@ -728,6 +819,7 @@ export struct TopicPage {
       if (this.loading || this.writeBusy) { return; }
       const refresh: boolean = this.reloadSignal !== this.handledReloadSignal;
       if (!refresh && this.postNumber === this.lastInputNumber) { return; }
+      this.restoreOwnerPin = false;
       this.lastInputNumber = this.postNumber;
       if (refresh) {
         this.handledReloadSignal = this.reloadSignal;
@@ -738,10 +830,40 @@ export struct TopicPage {
 
   @Monitor('session.revision')
   accountChanged(): void {
+    // The initial session check may finish before the reader's first response.
+    const opening: number = !this.topic && this.openingOwner === (this.session.user?.id ?? 0) &&
+      this.openingSession === forumApi.getSessionGeneration() ? this.openingFloor : 0;
+    // A late same-session confirmation must not replay a failed read (especially 429).
+    // Login, verification and actual account/session changes keep their full reset below.
+    if (opening > 0 && !this.loading && !this.posts.length && this.error && this.error === this.detailPlainError) {
+      void this.pins?.load(this.session.user?.id ?? 0);
+      return;
+    }
+    this.failedInitialFloor = 0;
+    this.openingFloor = 0;
+    this.detailPlainError = '';
+    this.detailRequest?.cancel();
+    this.cancelReplyReads();
+    this.completedReplies = [];
+    this.activeShareDismiss = undefined;
+    this.sharingPanelOpen = false;
+    this.showTopicOptions = false;
+    const owner: number = this.session.user?.id ?? 0;
+    void this.pins?.load(owner);
+    // A denied refresh removes the body but leaves the previous viewport and route alive.
+    const previousOwner: number = this.topic !== undefined ? this.topicOwnerId : this.openingOwner;
+    if (previousOwner >= 0 && owner !== previousOwner) {
+      // A retained destination can outlive login. Never seed the new owner's
+      // local pin with the previous reader's floor, even when currently hidden.
+      this.restoreOwnerPin = true;
+      this.currentNumber = 1;
+      this.pendingNumber = 0;
+      this.highlightedId = 0;
+    }
     this.resetReadingIdentity();
     this.quoteRequest?.cancel(); this.quoteRequest = undefined; this.showFlag = false; this.flagTarget = undefined;
     this.showHistory = false; this.historyTarget = undefined;
-    this.preserveRequestedFloor = false; this.viewportAnchorNumber = 0;
+    this.settledFloor = 0; this.preserveRequestedFloor = false; this.viewportAnchorNumber = 0;
     this.resetReaderControls();
     this.pendingVisibleReload = 0;
     this.writeRequest?.cancel();
@@ -756,6 +878,9 @@ export struct TopicPage {
       this.reactionEmojiUrls = new Map<string, string>();
     }
     this.pictureScrollOffset = 0;
+    this.picturePostId = 0;
+    this.pictureRect = undefined;
+    this.pictureCenter = 0;
     this.showPicture = false;
     this.pictureUrl = '';
     this.pictureUrls = [];
@@ -767,7 +892,7 @@ export struct TopicPage {
     this.loading = false;
     this.refreshing = false;
     this.rebuild();
-    if (!this.hidden && this.entered) { this.reload(this.currentNumber); }
+    if (!this.hidden && this.entered) { this.reload(opening || this.pendingNumber || this.currentNumber); }
   }
 
   private signedIn(): boolean {
@@ -840,10 +965,25 @@ export struct TopicPage {
   }
 
   private resetReaderControls(): void {
+    this.pictureRestoreRevision++;
     this.dismissEndFeedback();
     this.scrollPolicy.reset();
     this.toolbarExpanded = true;
   }
+
+  private missingFloorMessage(number: number): string {
+    return `第 ${number} 楼未包含在返回内容中，可能已删除或无权访问。`;
+  }
+
+  private releasePendingFloor(): void {
+    if (this.pendingNumber > 0 && this.error === this.missingFloorMessage(this.pendingNumber)) {
+      this.error = '';
+    }
+    this.pendingNumber = 0;
+  }
+
+  @Computed
+  get readerHeaderHeight(): number { return this.topInset + 56; }
 
   private readScroll(offset: number, state: ScrollState, source: ScrollSource): void {
     const blocked: boolean = this.hidden || this.showPicture || this.showJump || this.readerCovered || this.showTopicOptions ||
@@ -851,12 +991,22 @@ export struct TopicPage {
     const userDriven: boolean = source === ScrollSource.DRAG || source === ScrollSource.FLING ||
       source === ScrollSource.OTHER_USER_INPUT;
     if (userDriven && Number.isFinite(offset) && offset !== 0 && !blocked) {
+      this.pictureRestoreRevision++;
+      if (this.rows.length > 0) { this.failedInitialFloor = 0; }
+      // A real drag supersedes a queued local jump. Keep an unresolved floor until
+      // the viewport supplies a replacement, so its pin cannot fall back to #1.
+      if (this.pendingNumber > 0 && (this.viewportAnchorNumber > 0 ||
+        this.posts.some((post: Post): boolean => post.postNumber === this.pendingNumber))) {
+        this.releasePendingFloor();
+      }
+      this.settledFloor = 0;
+      this.replyAlignmentIndex = -1;
       this.preserveRequestedFloor = false;
       this.applyViewportReadingAnchor();
     }
     if (userDriven) { this.readTracker?.recordInteraction(Date.now()); }
     // contentStartOffset makes the native list's origin negative, including the overlay title.
-    const readingOffset: number = this.scroller.currentOffset().yOffset + this.topInset + 56;
+    const readingOffset: number = this.scroller.currentOffset().yOffset + this.readerHeaderHeight;
     const expanded: boolean | undefined = this.scrollPolicy.update(offset, userDriven,
       readingOffset <= 1, blocked || this.appearance.reduceMotion || this.appearance.highContrast || this.appearance.immersiveTopics === false);
     if (expanded !== undefined) { this.toolbarExpanded = expanded; }
@@ -872,6 +1022,10 @@ export struct TopicPage {
   }
 
   private settleReaderScroll(): void {
+    if (this.foreground && this.readingViewportActive()) {
+      if (this.pendingNumber === 0) { this.settledFloor = this.currentNumber; }
+      this.savePinnedFloor();
+    }
     this.scrollPolicy.reset();
     if (this.endFeedbackProgress <= 0 || this.hidden || this.showPicture || !this.topicEnded) { return; }
     if (this.appearance.reduceMotion) { this.endFeedbackProgress = 1; }
@@ -891,9 +1045,10 @@ export struct TopicPage {
     if (this.sliceStart > 0) { this.jump(1); }
     else {
       this.currentNumber = 1;
+      this.failedInitialFloor = 0;
       this.preserveRequestedFloor = true;
       this.highlightedId = 0;
-      this.pendingNumber = 0;
+      this.releasePendingFloor();
       if (this.appearance.reduceMotion) { this.scroller.scrollEdge(Edge.Top); }
       else { this.scroller.scrollEdge(Edge.Top, { velocity: 1200 }); }
     }
@@ -912,6 +1067,8 @@ export struct TopicPage {
   }
 
   private rebuild(): void {
+    const revision: number = ++this.floorLayoutRevision;
+    this.replyAlignmentIndex = -1;
     this.viewportAnchorNumber = 0;
     this.rows = topicTreeRows(this.posts, this.expanded, this.collapsed, this.treeView);
     const present: Set<number> = new Set<number>(this.rows.map((row: TopicTreeRow): number => row.post.postNumber));
@@ -922,11 +1079,17 @@ export struct TopicPage {
     });
     this.source.update(this.rows);
     if (this.pendingNumber > 0) {
-      setTimeout((): void => { this.locatePending(); }, 30);
+      const request: number = this.generation;
+      const target: number = this.pendingNumber;
+      setTimeout((): void => {
+        if (revision === this.floorLayoutRevision && request === this.generation && target === this.pendingNumber) {
+          this.locatePending();
+        }
+      }, 30);
     }
   }
 
-  private mergePosts(posts: Post[]): void {
+  private mergePosts(posts: Post[], revealFloor: number = 0): void {
     const byId: Map<number, Post> = new Map<number, Post>();
     this.posts.forEach((post: Post): void => { byId.set(post.id, post); });
     posts.forEach((post: Post): void => {
@@ -942,10 +1105,12 @@ export struct TopicPage {
       byId.set(post.id, post);
     });
     this.posts = Array.from(byId.values()).sort((left: Post, right: Post): number => left.postNumber - right.postNumber);
-    this.rebuild();
+    if (revealFloor > 0) { this.reveal(revealFloor); }
+    else { this.rebuild(); }
   }
 
   private reveal(number: number): void {
+    this.failedInitialFloor = 0;
     let post: Post | undefined = this.posts.find((item: Post): boolean => item.postNumber === number);
     const ancestors: number[] = [];
     while (post !== undefined) {
@@ -956,6 +1121,7 @@ export struct TopicPage {
     }
     this.expanded = Array.from(new Set<number>(this.expanded.concat(ancestors)));
     this.collapsed = this.collapsed.filter((id: number): boolean => !ancestors.includes(id));
+    this.releasePendingFloor();
     this.pendingNumber = number;
     this.rebuild();
   }
@@ -968,9 +1134,52 @@ export struct TopicPage {
       this.currentNumber = this.pendingNumber;
       this.preserveRequestedFloor = true;
       this.highlightedId = this.rows[index].post.id;
-      this.pendingNumber = 0;
+      this.releasePendingFloor();
+      this.replyAlignmentIndex = this.rows[index].depth > 0 ? index + 2 : -1;
       this.scroller.scrollToIndex(firstPost ? 0 : index + 2, false, ScrollAlign.START);
+      this.confirmNotice();
     }
+  }
+
+  // Expanding a branch moves its controls off the preceding cached row. START can use
+  // its old height. Check the actual item once, after the list reports it in view.
+  private alignRevealedReply(): void {
+    const index: number = this.replyAlignmentIndex;
+    if (index < 2) { return; }
+    this.replyAlignmentIndex = -1;
+    if (!this.preserveRequestedFloor || !this.foreground || !this.readingViewportActive() ||
+      this.rows[index - 2]?.post.id !== this.highlightedId) { return; }
+    try {
+      const rect: RectResult = this.scroller.getItemRect(index);
+      const delta: number = rect.y - this.readerHeaderHeight;
+      if (rect.height > 0 && Number.isFinite(delta) && delta < -0.5) {
+        this.scroller.scrollBy(0, delta);
+      }
+    } catch { /* The list can detach between visibility and measurement. */ }
+  }
+
+  // The new center index can arrive before onSizeChange. Reflow is not a reading gesture.
+  private readerViewportChanged(prev: SizeOptions, next: SizeOptions): void {
+    const width: number = Number(next.width);
+    const height: number = Number(next.height);
+    if (height > 0) { this.readerCenter = (this.readerHeaderHeight + height - this.bottomInset - 84) / 2; }
+    if (!this.foreground || !this.readingViewportActive() || this.pendingNumber > 0 ||
+      !(Number(prev.width) > 0 && Number(prev.height) > 0 && width > 0 && height > 0) ||
+      (Number(prev.width) === width && Number(prev.height) === height)) { return; }
+    const floor: number = this.preserveRequestedFloor ? this.currentNumber : this.settledFloor;
+    if (floor <= 0) { return; }
+    const row: number = this.rows.findIndex((value: TopicTreeRow): boolean => value.post.postNumber === floor);
+    if (row < 0) { return; }
+    this.currentNumber = floor;
+    this.preserveRequestedFloor = true;
+    try {
+      const rect: RectResult = this.scroller.getItemRect(row + 2);
+      const bottom: number = height - this.bottomInset - 84;
+      const visible: number = Math.min(bottom, rect.y + rect.height) - Math.max(this.readerHeaderHeight, rect.y);
+      if (bottom > this.readerHeaderHeight && (rect.height <= 0 || visible < Math.min(44, rect.height))) {
+        this.scroller.scrollToIndex(floor === 1 ? 0 : row + 2, false, ScrollAlign.START);
+      }
+    } catch { /* The destination can detach before measurement completes. */ }
   }
 
   private viewportReadingAnchorChanged(centerIndex: number): void {
@@ -988,19 +1197,61 @@ export struct TopicPage {
       row.post.postNumber === this.viewportAnchorNumber)) { this.currentNumber = this.viewportAnchorNumber; }
   }
 
+  // The supplemental header changes the height above the current row. Anchor to
+  // the measured row at completion, not the floor originally tapped.
+  private readerAnchor(): RectResult | undefined {
+    if (!this.foreground || !this.readingViewportActive() || this.pendingNumber > 0) { return undefined; }
+    const row: number = this.rows.findIndex((value: TopicTreeRow): boolean => value.post.postNumber === this.currentNumber);
+    if (row < 0) { return undefined; }
+    try {
+      const rect: RectResult = this.scroller.getItemRect(row + 2);
+      if (rect.height > 0 && Number.isFinite(rect.y)) { return rect; }
+    } catch { /* The list can already be detached. */ }
+    return undefined;
+  }
+
+  private preserveReaderAnchor(rect?: RectResult): void {
+    if (!rect || this.pendingNumber > 0 || !this.readingViewportActive()) { return; }
+    const row: number = this.rows.findIndex((value: TopicTreeRow): boolean => value.post.postNumber === this.currentNumber);
+    if (row < 0) { return; }
+    try {
+      this.scroller.scrollToIndex(row + 2, false, ScrollAlign.START,
+        { extraOffset: LengthMetrics.vp(this.readerHeaderHeight - rect.y) });
+    } catch { /* No pending scroll is retained after detachment. */ }
+  }
+
   private async reload(number: number = 1): Promise<void> {
     if (this.hidden) { return; }
     if (this.writeBusy) { this.pendingVisibleReload = number; this.refreshing = false; return; }
     if (this.loading) { this.refreshing = false; return; }
     this.pendingVisibleReload = 0;
+    this.failedInitialFloor = 0;
     this.resetReaderControls();
     const request: number = ++this.generation;
     const owner: number = this.session.user?.id || 0;
     this.loading = true;
     this.error = '';
+    this.detailPlainError = '';
+    this.detailRequest?.cancel();
+    this.cancelReplyReads();
+    const detailRequest: RequestCancellation = new RequestCancellation();
+    this.detailRequest = detailRequest;
+    let receivedDetail: boolean = false;
+    let readingEarly: boolean = false;
     try {
-      const detail: TopicDetail = await forumApi.fetchTopic(this.topicId, number);
+      if (this.restoreOwnerPin) {
+        await this.pins?.load(owner);
+        if (request !== this.generation || this.hidden || (this.session.user?.id || 0) !== owner) { return; }
+        number = this.pins?.find(owner, this.topicId)?.floor ?? 1;
+      }
+      this.openingFloor = number;
+      this.openingOwner = owner;
+      this.openingSession = forumApi.getSessionGeneration();
+      const detail: TopicDetail = await forumApi.fetchTopic(this.topicId, number, detailRequest, true);
       if (request !== this.generation || this.hidden || (this.session.user?.id || 0) !== owner) { return; }
+      receivedDetail = true;
+      this.openingFloor = 0;
+      this.restoreOwnerPin = false;
       this.topic = detail;
       this.topicBookmarkId = detail.topicBookmarkId ?? 0;
       this.topicCategory = undefined;
@@ -1017,20 +1268,60 @@ export struct TopicPage {
       this.collapsed = [];
       this.completedReplies = [];
       if (detail.postStream.stream.length > 0 && !this.consumed.includes(detail.postStream.stream[0])) {
-        const original: Post[] = await forumApi.fetchPosts(this.topicId, [detail.postStream.stream[0]]);
-        if (request !== this.generation || this.hidden) { return; }
+        // The requested reply can already be read while the first post is still pending.
+        readingEarly = number > 1 && this.posts.some((post: Post): boolean => post.postNumber === number);
+        if (readingEarly) {
+          this.loading = false; this.refreshing = false;
+          this.reveal(number);
+        } else {
+          // A failed supplemental read must not turn a nearby row into the requested floor.
+          this.pendingNumber = number;
+        }
+        const original: Post[] = await forumApi.fetchPosts(this.topicId, [detail.postStream.stream[0]], detailRequest);
+        if (request !== this.generation || this.hidden || detailRequest.isCancelled ||
+          owner !== (this.session.user?.id ?? 0) || this.consumed.includes(detail.postStream.stream[0])) { return; }
+        const anchor: RectResult | undefined = readingEarly ? this.readerAnchor() : undefined;
         this.consumed = this.consumed.concat([detail.postStream.stream[0]]);
         this.mergePosts(original);
+        this.preserveReaderAnchor(anchor);
       }
-      this.reveal(number);
+      if (!readingEarly) { this.reveal(number); }
       if (this.posts.length > 0 && !this.posts.some((post: Post): boolean => post.postNumber === number)) {
-        this.error = `第 ${number} 楼未包含在返回内容中，可能已删除或无权访问。`;
+        this.error = this.missingFloorMessage(number);
       }
     } catch (error) {
-      if (request === this.generation && !this.hidden) { this.error = failureMessage(error); }
+      if (request === this.generation && !this.hidden && !detailRequest.isCancelled && owner === (this.session.user?.id ?? 0)) {
+        if (!receivedDetail && this.pendingNumber !== number) {
+          this.releasePendingFloor();
+          this.failedInitialFloor = number;
+        }
+        // A missing numbered floor or a failed supplemental fetch does not revoke the whole topic.
+        if (!receivedDetail && error instanceof ForumApiError &&
+          (error.kind === ForumErrorKind.AuthenticationRequired || error.kind === ForumErrorKind.Forbidden ||
+            (error.kind === ForumErrorKind.NotFound && number === 1))) {
+          this.resetReadingIdentity();
+          this.quoteRequest?.cancel(); this.quoteRequest = undefined;
+          this.showFlag = false; this.flagTarget = undefined;
+          this.showHistory = false; this.historyTarget = undefined;
+          this.showPicture = false; this.pictureUrl = ''; this.pictureUrls = [];
+          this.showJump = false; this.showTopicOptions = false;
+          this.topic = undefined; this.topicCategory = undefined; this.topicBookmarkId = 0;
+          this.posts = [];
+        }
+        const anchor: RectResult | undefined = readingEarly ? this.readerAnchor() : undefined;
+        this.error = failureMessage(error);
+        this.preserveReaderAnchor(anchor);
+        if (error instanceof ForumApiError && error.kind !== ForumErrorKind.AuthenticationRequired &&
+          error.kind !== ForumErrorKind.VerificationRequired && error.kind !== ForumErrorKind.Forbidden) {
+          this.detailPlainError = this.error;
+        }
+      }
     } finally {
-      if (request === this.generation) { this.loading = false; this.refreshing = false; }
-      this.rebuild();
+      if (this.detailRequest === detailRequest) { this.detailRequest = undefined; }
+      if (request === this.generation && !readingEarly) {
+        this.loading = false; this.refreshing = false;
+        this.rebuild();
+      }
     }
   }
 
@@ -1066,15 +1357,18 @@ export struct TopicPage {
     const ids: number[] = previous ? this.previousIds.slice(-20) : this.nextIds.slice(0, 20);
     if (ids.length === 0) { return; }
     const request: number = this.generation;
-    const anchor: number = this.currentNumber;
+    const anchor: number = this.pendingNumber || this.currentNumber;
+    // Manual pagination may already include the first post. Retire its separate read.
+    if (previous && ids.includes(this.stream[0])) { this.detailRequest?.cancel(); }
     this.loading = true;
     try {
       const result: Post[] = await forumApi.fetchPosts(this.topicId, ids);
       if (request !== this.generation || this.hidden) { return; }
       this.consumed = Array.from(new Set<number>(this.consumed.concat(ids)));
-      if (previous) { this.sliceStart = this.stream.indexOf(ids[0]); this.pendingNumber = anchor; }
+      if (previous) { this.sliceStart = this.stream.indexOf(ids[0]); }
       else { this.sliceEnd = this.stream.indexOf(ids[ids.length - 1]); }
-      this.mergePosts(result);
+      // A previously missing parent can fold the anchor into a collapsed branch.
+      this.mergePosts(result, previous ? anchor : 0);
     } catch (error) {
       if (request === this.generation && !this.hidden) { this.error = failureMessage(error); }
     } finally {
@@ -1095,12 +1389,16 @@ export struct TopicPage {
     if (this.loading || this.writeBusy || this.stream.length === 0) { return; }
     this.resetReaderControls();
     this.loading = true;
-    this.error = '';
     const request: number = this.generation;
     const ids: number[] = this.stream.slice(-20);
     try {
       const result: Post[] = await forumApi.fetchPosts(this.topicId, ids);
       if (request !== this.generation || this.hidden) { return; }
+      if (result.length === 0 || (this.stream.length > 1 && !result.some((post: Post): boolean => post.postNumber > 1))) {
+        this.getUIContext().getPromptAction().showToast({ message: '暂无可读取的最新回复' });
+        return;
+      }
+      this.error = '';
       const root: Post | undefined = this.posts.find((post: Post): boolean => post.postNumber === 1);
       this.posts = root === undefined ? [] : [root];
       this.sliceStart = Math.max(0, this.stream.length - 20);
@@ -1116,35 +1414,55 @@ export struct TopicPage {
     }
   }
 
+  private cancelReplyReads(): void {
+    this.replyRequests.forEach((request: RequestCancellation): void => { request.cancel(); });
+    this.replyRequests.clear();
+    this.loadingReplies = [];
+  }
+
   private async expandReplies(row: TopicTreeRow): Promise<void> {
+    const owner: number = this.session.user?.id ?? 0;
+    if (this.hidden || this.topicOwnerId !== owner) { return; }
+    const generation: number = this.generation;
+    const current = (): boolean => generation === this.generation && !this.hidden &&
+      owner === (this.session.user?.id ?? 0);
     this.collapsed = this.collapsed.filter((id: number): boolean => id !== row.rootId);
     this.expanded = Array.from(new Set<number>(this.expanded.concat([row.rootId])));
     this.rebuild();
     const ids: number[] = row.unloadedIds.filter((id: number): boolean => !this.completedReplies.includes(id));
     for (const id of ids) {
-      if (this.loadingReplies.includes(id) || this.hidden) { continue; }
+      if (!current()) { return; }
+      if (this.loadingReplies.includes(id)) { continue; }
+      const request: RequestCancellation = new RequestCancellation();
+      this.replyRequests.add(request);
       this.loadingReplies = this.loadingReplies.concat([id]);
       try {
         let after: number = 0;
         let more: boolean = true;
-        while (more && !this.hidden) {
-          const request: number = this.generation;
-          const replies: Post[] = await forumApi.fetchReplies(id, after);
-          if (request !== this.generation || this.hidden) { return; }
+        while (more) {
+          const replies: Post[] = await forumApi.fetchReplies(id, after, request);
+          if (!current() || request.isCancelled) { return; }
           this.mergePosts(replies);
           const next: number = replies.length === 0 ? after : Math.max(...replies.map((post: Post): number => post.postNumber));
           more = replies.length > 0 && next > after;
           after = next;
         }
         this.completedReplies = Array.from(new Set<number>(this.completedReplies.concat([id])));
-      } catch (error) { this.error = failureMessage(error); }
-      finally { this.loadingReplies = this.loadingReplies.filter((item: number): boolean => item !== id); }
+      } catch (error) {
+        if (!current() || request.isCancelled) { return; }
+        this.error = failureMessage(error);
+      } finally {
+        if (this.replyRequests.delete(request)) {
+          this.loadingReplies = this.loadingReplies.filter((item: number): boolean => item !== id);
+        }
+      }
     }
     this.rebuild();
   }
 
   private async quotePost(post: Post): Promise<void> {
-    if (!this.signedIn() || !this.topic?.canReply || this.writeBusy || this.hidden) { return; }
+    if (!this.signedIn() || !this.topic?.canReply || this.writeBusy || this.hidden ||
+      this.topic.id !== this.topicId || (post.topicId > 0 && post.topicId !== this.topicId)) { return; }
     this.quoteRequest?.cancel();
     const cancellation: RequestCancellation = new RequestCancellation();
     this.quoteRequest = cancellation;
@@ -1165,8 +1483,15 @@ export struct TopicPage {
     } finally { if (this.quoteRequest === cancellation) { this.quoteRequest = undefined; } }
   }
 
+  private canLinkPost(post: Post): boolean {
+    return !this.hidden && !this.session.loading && !this.session.lastError &&
+      this.topicOwnerId === (this.session.user?.id ?? 0) && this.topic?.id === this.topicId &&
+      (post.topicId === 0 || post.topicId === this.topicId) &&
+      this.posts.some((item: Post): boolean => item.id === post.id && item.postNumber === post.postNumber);
+  }
+
   private async copyLink(post: Post): Promise<void> {
-    if (this.hidden) { return; }
+    if (!this.canLinkPost(post)) { return; }
     const request: number = this.generation;
     try {
       await copyPostLink(this.topicId, post.postNumber);
@@ -1181,17 +1506,23 @@ export struct TopicPage {
   }
 
   private async sharePost(post: Post, anchorId: string = ''): Promise<void> {
-    if (this.hidden) { return; }
+    if (this.sharingPanelOpen || !this.canLinkPost(post)) { return; }
     const request: number = this.generation;
+    const dismiss: () => void = (): void => {
+      if (this.activeShareDismiss !== dismiss) { return; }
+      this.activeShareDismiss = undefined;
+      this.sharingPanelOpen = false;
+      this.syncReadingContext();
+    };
+    this.activeShareDismiss = dismiss;
     this.sharingPanelOpen = true; this.syncReadingContext();
     try {
       const context: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       await sharePostLink(context, this.topicId, post.postNumber, this.topic?.title || 'LINUX DO',
-        anchorId || `post_more_${post.id}`, (): void => {
-          if (request === this.generation) { this.sharingPanelOpen = false; this.syncReadingContext(); }
-        });
+        anchorId || `post_more_${post.id}`, dismiss);
     } catch {
-      this.sharingPanelOpen = false; this.syncReadingContext();
+      if (this.activeShareDismiss !== dismiss) { return; }
+      dismiss();
       if (request === this.generation && !this.hidden) {
         this.getUIContext().getPromptAction().showToast({ message: '暂时无法打开分享面板，可以复制楼层链接。' });
       }
@@ -1358,6 +1689,34 @@ export struct TopicPage {
     });
   }
 
+  private restorePicturePosition(): void {
+    const before: RectResult | undefined = this.pictureRect;
+    try {
+      if (before && before.height > 0) {
+        const row: number = this.rows.findIndex((value: TopicTreeRow): boolean => value.post.id === this.picturePostId);
+        if (row < 0) { return; }
+        const now: RectResult = this.scroller.getItemRect(row + 2);
+        // Reflow can move the tapped row even when the absolute offset is unchanged.
+        if (now.height <= 0) {
+          this.scroller.scrollToIndex(row + 2, false, ScrollAlign.START);
+          return;
+        }
+        let top: number = before.y;
+        if (now.width !== before.width && this.pictureCenter > 0 && this.readerCenter > 0) {
+          // A tall floor can span many screens. Keep its middle reading point
+          // when rotating inside it, while a floor opened at its head stays at the head.
+          const fraction: number = (this.pictureCenter - before.y) / before.height;
+          top = before.y < this.readerHeaderHeight - 0.5 && fraction > 0 && fraction < 1 ?
+            this.readerCenter - now.height * fraction : Math.min(before.y, this.readerCenter);
+        }
+        const delta: number = now.y - top;
+        if (Number.isFinite(delta) && Math.abs(delta) > 0.5) { this.scroller.scrollBy(0, delta); }
+        return;
+      }
+      this.scroller.scrollTo({ xOffset: 0, yOffset: this.pictureScrollOffset, animation: false });
+    } catch { /* The list can detach while the viewer is closing. */ }
+  }
+
   private picture(url: string, post?: Post): void {
     const safe: string = postContentUrl(url);
     if (!safe.startsWith('https://')) { this.error = '无法查看不安全的图片地址。'; return; }
@@ -1367,7 +1726,17 @@ export struct TopicPage {
     this.pictureUrls = Array.from(new Set<string>(urls.concat([safe])));
     this.pictureInitialIndex = this.pictureUrls.indexOf(safe);
     this.pictureUrl = safe;
+    this.pictureRestoreRevision++;
     this.pictureScrollOffset = this.scroller.currentOffset().yOffset;
+    this.picturePostId = post?.id || 0;
+    this.pictureCenter = this.readerCenter;
+    this.pictureRect = undefined;
+    if (post) {
+      const row: number = this.rows.findIndex((value: TopicTreeRow): boolean => value.post.id === this.picturePostId);
+      if (row >= 0) {
+        try { this.pictureRect = this.scroller.getItemRect(row + 2); } catch { /* Use the saved offset. */ }
+      }
+    }
     this.dismissEndFeedback();
     this.scrollPolicy.reset();
     this.showPicture = true;
@@ -1472,28 +1841,75 @@ export struct TopicPage {
 
   @Builder
   jumpSheet() {
-    Column({ space: 18 }) {
-      Text('跳转到楼层').fontSize(23).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
-      TextInput({ text: this.jumpInput, placeholder: '输入楼层号' }).type(InputType.Number).height(52).id('jump_input')
-        .onChange((value: string): void => { this.jumpInput = value; })
-      Button('前往', { type: ButtonType.Capsule }).width('100%').height(48).id('jump_go')
-        .enabled(Number(this.jumpInput) > 0 && Number.isInteger(Number(this.jumpInput)) && !this.loading)
-        .onClick(() => { this.jump(Number(this.jumpInput)); })
-      Row({ space: 12 }) {
-        Button('首楼', { buttonStyle: ButtonStyleMode.TEXTUAL }).layoutWeight(1).onClick(() => { this.jump(1); })
-        Button('最新回复', { buttonStyle: ButtonStyleMode.TEXTUAL }).layoutWeight(1)
-          .onClick(() => { this.showJump = false; this.tail(); })
-      }.width('100%')
-      Button('回到话题顶部', { buttonStyle: ButtonStyleMode.TEXTUAL }).width('100%').height(44).id('topic_back_to_top')
-        .enabled(!this.loading && !this.writeBusy && this.posts.length > 0)
-        .onClick((): void => { this.showJump = false; this.backToTopicTop(); })
-      if (!this.appearance.reduceMotion && !this.appearance.highContrast) {
-        Button('收起阅读工具栏', { buttonStyle: ButtonStyleMode.TEXTUAL }).width('100%').height(44)
-          .id('topic_toolbar_collapse').onClick((): void => { this.toggleReaderTools(); })
-      }
-    }.width('100%').padding(24).alignItems(HorizontalAlign.Start)
+    Column() {
+      // Keep scrollable controls below the system close button, even with enlarged text.
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center }) {
+        Text('楼层导航').fontSize(21).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+          .constraintSize({ minHeight: 24 }).margin({ right: 8 })
+        Text(`${this.visibleFloor} / ${this.totalFloors}`).fontSize(14).fontColor($r('app.color.text_secondary'))
+          .accessibilityText(`当前第 ${this.visibleFloor} 楼，共 ${this.totalFloors} 楼`)
+      }.width('100%').padding({ left: 22, right: 64, top: 22, bottom: 14 })
+      this.jumpBody()
+    }.width('100%').height('100%')
   }
 
+  @Builder
+  jumpBody() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Row({ space: 10 }) {
+          TextInput({ text: this.jumpInput, placeholder: '输入楼层号' }).type(InputType.Number)
+            .height(48).layoutWeight(1).id('jump_input').accessibilityText('目标楼层')
+            .onChange((value: string): void => { this.jumpInput = value; })
+          Button('前往', { type: ButtonType.Capsule }).height(48).id('jump_go')
+            .enabled(/^[1-9][0-9]*$/.test(this.jumpInput) && Number.isSafeInteger(Number(this.jumpInput)) &&
+              !this.loading && !this.writeBusy)
+            .onClick(() => { this.jump(Number(this.jumpInput)); })
+        }.width('100%')
+        Row({ space: 4 }) {
+          Button('首楼', { buttonStyle: ButtonStyleMode.TEXTUAL }).layoutWeight(1).height(44).id('topic_back_to_top')
+            .accessibilityText('回到话题首楼').enabled(!this.loading && !this.writeBusy && this.posts.length > 0)
+            .onClick((): void => { this.showJump = false; this.backToTopicTop(); })
+          Button('最新回复', { buttonStyle: ButtonStyleMode.TEXTUAL }).layoutWeight(1).height(44)
+            .enabled(!this.loading && !this.writeBusy && this.stream.length > 0)
+            .onClick(() => { this.showJump = false; this.tail(); })
+        }.width('100%')
+        if (this.authorReplies.length > 0) {
+          Column({ space: 4 }) {
+            Row({ space: 8 }) {
+              Text('楼主回复').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+                .layoutWeight(1)
+              Text(`已加载 ${this.authorReplies.length} 条`).fontSize(12).fontColor($r('app.color.text_secondary'))
+            }.width('100%')
+            Text(`@${this.originalAuthor}`).fontSize(13).fontColor($r('app.color.text_secondary'))
+              .maxLines(1).width('100%').textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.width('100%')
+          Column() {
+            ForEach(this.authorReplies, (entry: AuthorReply) => {
+              Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+                Row({ space: 10 }) {
+                  Text(`#${entry.number}`).fontSize(14).fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.accent')).constraintSize({ minWidth: 42 })
+                  Text(entry.text).fontSize(14).fontColor($r('app.color.text_primary')).maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+                  SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(12).fontColor([$r('app.color.text_secondary')])
+                }.width('100%')
+              }.height(50).width('100%').borderRadius(10).padding({ left: 10, right: 10 })
+                .backgroundColor(entry.number === this.visibleFloor ? $r('app.color.selected_background') : Color.Transparent)
+                .accessibilitySelected(entry.number === this.visibleFloor)
+                .accessibilityText(`楼主第 ${entry.number} 楼，${entry.text}`).id(`author_floor_${entry.number}`)
+                .enabled(!this.loading && !this.writeBusy)
+                .onClick((): void => { this.locateAuthorReply(entry.id); })
+            }, (entry: AuthorReply): string => `${entry.id}_${entry.number}_${entry.text}`)
+          }.width('100%')
+        }
+        if (!this.appearance.reduceMotion && !this.appearance.highContrast) {
+          Button('收起阅读工具栏', { buttonStyle: ButtonStyleMode.TEXTUAL }).width('100%').height(44)
+            .id('topic_toolbar_collapse').onClick((): void => { this.toggleReaderTools(); })
+        }
+      }.width('100%').padding({ left: 22, right: 22, bottom: 22 }).alignItems(HorizontalAlign.Start)
+    }.width('100%').layoutWeight(1).align(Alignment.Top)
+  }
 
   @Builder
   historySheet() {
@@ -1522,6 +1938,13 @@ export struct TopicPage {
             if (this.topic !== undefined) { this.topic.details.notificationLevel = level; }
           } })
         Divider().color($r('app.color.divider'))
+        Button(this.pins?.ready ? (this.pinned ? '取消固定' : '固定到本机') : '重新读取固定话题',
+          { buttonStyle: ButtonStyleMode.TEXTUAL }).width('100%').height(48).id('topic_pin')
+          .enabled(!this.loading && !this.pins?.busy && this.topic !== undefined && (!!this.pins?.ready || !!this.pins?.error))
+          .onClick((): void => { void this.togglePin(); })
+        if (this.pins?.error) {
+          Text(this.pins?.error ?? '').fontSize(14).fontColor($r('app.color.text_secondary')).width('100%').textAlign(TextAlign.Center)
+        }
         Button(this.topicBookmarkId > 0 ? '取消收藏话题' : '收藏话题',
           { buttonStyle: ButtonStyleMode.TEXTUAL }).width('100%').height(48)
           .enabled(!this.loading && !this.writeBusy && this.topic !== undefined)
@@ -1583,7 +2006,8 @@ export struct TopicPage {
         radiusVp: 22, lightId: 'reader_header_touch_light' }).width(88).height(44)
         .bindSheet($$this.showTopicOptions, this.topicOptionsSheet, { height: SheetSize.MEDIUM, dragBar: true,
           backgroundColor: $r('app.color.surface'), onDisappear: (): void => { this.showTopicOptions = false; } })
-    }.width('100%').height(this.topInset + 56).padding({ left: 8, right: 8, top: this.topInset })
+    }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH }).height(this.readerHeaderHeight)
+      .padding({ left: 8, right: 8, top: this.topInset })
       .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP])
       .backgroundColor(this.appearance.effectLevel === 0 || this.appearance.highContrast ?
         $r('app.color.surface') : $r('app.color.reading_glass_tint'))
@@ -1601,6 +2025,7 @@ export struct TopicPage {
           Row({ space: 7 }) {
             SymbolGlyph($r('sys.symbol.message')).fontSize(20).fontColor([$r('app.color.text_primary')])
             Text(this.replyEnabled ? '回复话题' : this.replyLabel).fontSize(14).maxLines(1)
+              .layoutWeight(1).minFontSize('12vp').maxFontSize(14)
               .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.text_primary'))
           }.width('100%').justifyContent(FlexAlign.Start).padding({ left: 16, right: 4 })
         }.height(52).layoutWeight(1).id('topic_reply_entry')
@@ -1620,14 +2045,15 @@ export struct TopicPage {
           Row({ space: 7 }) {
             Column({ space: 5 }) {
               Text(`${this.visibleFloor} / ${this.totalFloors}`).fontSize(12).fontColor($r('app.color.text_primary'))
-                .maxLines(1).minFontSize(10).maxFontSize(12).id('topic_floor_progress')
+                .width('100%').textAlign(TextAlign.Center).maxLines(2).minFontSize('10vp').maxFontSize(12)
+                .constraintSize({ maxHeight: 36 }).id('topic_floor_progress')
               Progress({ value: this.visibleFloor, total: this.totalFloors, type: ProgressType.Linear })
                 .width(46).height(3).color($r('app.color.accent')).backgroundColor($r('app.color.divider'))
                 .accessibilityLevel('no')
-            }
+            }.layoutWeight(1)
             SymbolGlyph($r('sys.symbol.slider_horizontal_2')).fontSize(18).fontColor([$r('app.color.text_primary')])
           }.width('100%').justifyContent(FlexAlign.Center)
-        }.width(90).height(52).id('topic_jump')
+        }.width(90).height(52).padding({ left: 4, right: 6 }).id('topic_jump')
           .backgroundColor(Color.Transparent).stateEffect(false).systemMaterial(uiMaterial.Material.empty)
           .enabled(this.topic !== undefined)
           .accessibilityText(`楼层导航，当前第 ${this.visibleFloor} 楼，共 ${this.totalFloors} 楼`)
@@ -1648,8 +2074,9 @@ export struct TopicPage {
       ReaderGlassSurface({ appearance: this.appearance, content: this.readerUnifiedControls, nativeBar: true, radiusVp: 26 })
         .height(52).width(this.readerSurfaceWidth).id('topic_reader_toolbar')
         .animation({ duration: this.appearance.reduceMotion ? 0 : 220, curve: Curve.EaseInOut })
+        // The two-way binding owns dismissal. A late onDisappear can otherwise close a reopened sheet.
         .bindSheet($$this.showJump, this.jumpSheet, { height: SheetSize.MEDIUM, dragBar: true,
-          backgroundColor: $r('app.color.surface'), onDisappear: (): void => { this.showJump = false; } })
+          backgroundColor: $r('app.color.surface') })
     }.width('100%').height(76).padding({ left: 16, right: 16 })
       .justifyContent(this.readerToolsVisible ? FlexAlign.Center : FlexAlign.End)
       .hitTestBehavior(HitTestMode.Transparent)
@@ -1692,7 +2119,7 @@ export struct TopicPage {
 
   build() {
     NavDestination() {
-      Stack({ alignContent: Alignment.TopStart }) {
+      Stack({ alignContent: Alignment.Top }) {
       Column() {
         Refresh({ refreshing: $$this.refreshing }) {
           List({ scroller: this.scroller, space: 0 }) {
@@ -1702,21 +2129,23 @@ export struct TopicPage {
                   Text(this.error).fontSize(14).fontColor($r('app.color.text_primary')).width('100%')
                   Row({ space: 10 }) {
                     Button('重试', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(40)
-                      .enabled(!this.loading && !this.writeBusy).onClick(() => { this.reload(this.currentNumber); })
-                    Button('登录 / 完成验证', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(40).onClick(this.onLogin)
+                      .enabled(!this.loading && !this.writeBusy).onClick(() => { this.reload(this.pendingNumber || this.failedInitialFloor || this.currentNumber); })
+                    if (this.error !== this.detailPlainError) {
+                      Button('登录 / 完成验证', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(40).onClick(this.onLogin)
+                    }
                   }.width('100%')
                 }.padding(16).backgroundColor($r('app.color.selected_background')).width('100%')
               } else if (this.topic === undefined) {
                 Text(this.loading ? '正在打开帖子…' : '帖子').fontSize(18).fontColor($r('app.color.text_secondary')).padding(16)
               } else { Blank().height(1) }
-            }
+            }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH })
 
             ListItem() {
               if (this.previousIds.length > 0) {
                 Button(`加载之前的楼层（${this.previousIds.length}）`, { buttonStyle: ButtonStyleMode.TEXTUAL })
                   .height(44).width('100%').enabled(!this.loading).onClick(() => { this.error = ''; this.loadSlice(true); })
               } else { Blank().height(1) }
-            }
+            }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH })
             LazyForEach(this.source, (row: ObservedTopicTreeRow) => {
               ListItem() {
                 Column({ space: 0 }) {
@@ -1776,7 +2205,8 @@ export struct TopicPage {
                   }
                 }.width('100%').padding({ left: row.depth > 0 ? 48 : 0, right: row.depth > 0 ? 16 : 0 })
                   .backgroundColor($r('app.color.surface'))
-              }.onVisibleAreaChange([0, 0.01], (visible: boolean, ratio: number): void => {
+              }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH })
+              .onVisibleAreaChange([0, 0.01], (visible: boolean, ratio: number): void => {
                 this.postVisibilityChanged(row.post.postNumber, visible && ratio > 0);
               }).onDisAppear((): void => { this.postVisibilityChanged(row.post.postNumber, false); })
             }, (row: TopicTreeRow): string => `${row.post.id}-${row.rootId}-${row.depth}`)
@@ -1790,9 +2220,12 @@ export struct TopicPage {
                     .onClick(() => { this.error = ''; this.loadSlice(false); })
                 } else { Blank().height(1) }
               }.width('100%')
-            }
-          }.width('100%').height('100%')
-            .contentStartOffset(this.topInset + 56).contentEndOffset(84 + this.bottomInset).cachedCount(3)
+            }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH })
+          }.width('100%').height('100%').alignListItem(ListItemAlign.Center)
+            .onSizeChange((prev: SizeOptions, next: SizeOptions): void => {
+              this.readerViewportChanged(prev, next);
+            })
+            .contentStartOffset(this.readerHeaderHeight).contentEndOffset(84 + this.bottomInset).cachedCount(3)
             .scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true, effectEdge: EffectEdge.END })
             .onWillScroll((offset: number, state: ScrollState, source: ScrollSource): void => {
               this.readScroll(offset, state, source);
@@ -1803,7 +2236,7 @@ export struct TopicPage {
             })
             .onReachEnd(() => { if (this.entered && !this.showPicture && !this.error) { this.loadSlice(false); } })
         }.height('100%')
-          .layoutWeight(1).onRefreshing(() => { this.reload(this.currentNumber); })
+          .layoutWeight(1).onRefreshing(() => { this.reload(this.pendingNumber || this.failedInitialFloor || this.currentNumber); })
       }.width('100%').height('100%')
       if (!this.showPicture) {
         this.readerHeader()
@@ -1832,9 +2265,12 @@ export struct TopicPage {
       .onBackPressed((): boolean => { if (this.showPicture) { this.showPicture = false; return true; } return false; })
       .onShown(() => {
         this.hidden = false;
+        void this.pins?.load(this.session.user?.id ?? 0);
         this.loading = false;
-        const number: number = !this.entered || this.postNumber !== this.lastInputNumber ||
-          this.reloadSignal !== this.handledReloadSignal ? this.postNumber : this.currentNumber;
+        const newTarget: boolean = !this.entered || this.postNumber !== this.lastInputNumber ||
+          this.reloadSignal !== this.handledReloadSignal;
+        if (newTarget) { this.restoreOwnerPin = false; }
+        const number: number = newTarget ? this.postNumber : this.pendingNumber || this.failedInitialFloor || this.currentNumber;
         this.lastInputNumber = this.postNumber;
         this.handledReloadSignal = this.reloadSignal;
         this.entered = true;
@@ -1842,9 +2278,10 @@ export struct TopicPage {
         this.startReadingTimer();
         this.reload(number);
       })
-      .onHidden(() => { this.dismissEndFeedback(); this.scrollPolicy.reset(); this.showPicture = false;
+      .onHidden(() => { this.detailRequest?.cancel(); this.cancelReplyReads(); this.savePinnedFloor(); this.dismissEndFeedback(); this.scrollPolicy.reset(); this.showPicture = false;
         this.quoteRequest?.cancel(); this.quoteRequest = undefined; this.showFlag = false; this.flagTarget = undefined;
         this.showHistory = false; this.historyTarget = undefined;
+        this.replyAlignmentIndex = -1;
         this.hidden = true; this.syncReadingContext(); void this.flushReadingTimings(true);
         if (this.readTimer !== 0) { clearInterval(this.readTimer); this.readTimer = 0; }
         this.sharingPanelOpen = false; this.showTopicOptions = false;

@@ -423,3 +423,42 @@ test('static images and descriptors not yet attached to an Image need no visibil
   assert.doesNotThrow(() => unattached.image.animationVisibility(true, 1, unattached.identity));
   assert.deepEqual(unattached.controllerCalls, []);
 });
+
+function bodyImage() {
+  const code = (extract(source('components/RichPostContent'), 'struct PostContentImage', '  build() {') + '\n}\n')
+    .replace('struct PostContentImage', 'export class PostContentImage')
+    .replace(/^\s*@(?:Computed|Monitor\([^\n]*\))\s*\n/gm, '\n')
+    .replace(/@(Param|Event|Local) /g, '');
+  const { PostContentImage } = load(code, { postImageLayout: rich.postImageLayout });
+  return new PostContentImage();
+}
+
+test('media: a long post reserves the image frame before loading and keeps visited pictures mounted', () => {
+  const image = bodyImage();
+  Object.assign(image, { sourceWidth: 720, sourceHeight: 6000, bodyWidth: 328 });
+  const initial = image.imageLayout;
+  assert.equal(initial.previewHeight, 656);
+  assert.equal(image.requested, false);
+  image.visibilityChanged(true);
+  assert.equal(image.requested, true);
+  image.visibilityChanged(false);
+  assert.equal(image.requested, true);
+  image.visibilityChanged(true);
+  assert.deepEqual(image.imageLayout, initial);
+});
+
+test('media: a hidden image loses its old owner and dimensions without loading the replacement', () => {
+  const image = bodyImage();
+  image.visibilityChanged(true);
+  image.naturalWidth = 99;
+  image.naturalHeight = 120;
+  image.visibilityChanged(false);
+  image.ownerId = 18;
+  image.imageChanged();
+  assert.equal(image.requested, false);
+  assert.equal(image.naturalWidth + image.naturalHeight, 0);
+  image.visibilityChanged(true);
+  image.url = 'https://linux.do/uploads/b.png';
+  image.imageChanged();
+  assert.equal(image.requested, true);
+});

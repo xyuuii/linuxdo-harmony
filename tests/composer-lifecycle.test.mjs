@@ -79,9 +79,9 @@ function runtime({ delayedGet = false, creatingTopic = false, savedDraft } = {})
     async delete(draftKey) { saved.delete(draftKey); }
   };
   const api = {
-      async fetchTopic() {
+      async fetchTopic(topicId) {
         assert.equal(creatingTopic, false, 'New-topic preparation and submission must never request topic 0.');
-        return { title: 'fixture topic', canReply: true };
+        return { id: topicId, title: 'fixture topic', canReply: true };
       },
       async fetchCreateTopicCategories(request) { categoryReads.push(request); return permissions.categories; },
       async createTopic(title, raw, categoryId, tags, request) {
@@ -90,16 +90,21 @@ function runtime({ delayedGet = false, creatingTopic = false, savedDraft } = {})
       },
       async createPost(topicId, raw, replyTo, request) {
         writes.push({ topicId, raw, replyTo, request });
-        return { postNumber: 9 };
+        return { id: 501, topicId: 100, postNumber: 9, replyToPostNumber: 0 };
       },
       fetchPosts: forbidden, fetchPostRaw: forbidden, updatePost: forbidden, uploadFile: forbidden
   };
+  const repo = load(source('services/DraftRepository').replace(/^import .*;\n/gm, ''));
+  const selections = repo.localDraftAttachments;
+  const io = { open: forbidden };
+  const photos = { PhotoSelectOptions: class {}, PhotoViewMIMETypes: { IMAGE_TYPE: 1 }, PhotoViewPicker: forbidden };
   const { ComposerPage } = load(plainComposer, {
-    forumSession: session, loadAppearanceSettings: () => ({}), ...cancellation, ...draftRepository, localDraftAttachments: new Map(),
+    forumSession: session, loadAppearanceSettings: () => ({}), ...cancellation, ...repo,
+    uploadedFileMarkdown: load(source('models/ForumModels')).uploadedFileMarkdown,
     forumApi: api, $r: name => name,
     preferences: { async getPreferences() { return store; } },
-    fileIo: { open: forbidden }, picker: { DocumentViewPicker: forbidden },
-    photoAccessHelper: { PhotoViewPicker: forbidden },
+    fileIo: io, picker: { DocumentViewPicker: forbidden },
+    photoAccessHelper: photos,
     setTimeout(callback, delay) { const id = ++timerId; timers.set(id, { callback, delay }); return id; },
     clearTimeout(id) { timers.delete(id); }
   });
@@ -119,6 +124,7 @@ function runtime({ delayedGet = false, creatingTopic = false, savedDraft } = {})
     page.presentationHidden();
   };
   return { page, session, key, replyKey, saved, puts, gets, dialogs, done, submitted, created, toasts,
+    photos, io, selections, store,
     writes, timers, getEntered, permissions, categoryReads, api,
     releaseGet: value => releaseGet(value) };
 }
@@ -523,4 +529,492 @@ test('supplementary draft-list metadata failure cannot prevent the actual draft 
   state.page.changeDraft('Keep the actual text'); await state.page.saveDraft();
   assert.equal(state.saved.get(state.key), 'Keep the actual text'); assert.equal(flushes, 1);
   assert.equal(state.page.saveMessage, '草稿已保存在本机');
+});
+
+async function openReply() {
+  const state = runtime();
+  state.page.presentationShown();
+  await settle();
+  return state;
+}
+
+function blockedWrite(store, key) {
+  const put = store.put.bind(store);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let first = true;
+  store.put = async (target, value) => {
+    if (target === key && first) { first = false; await gate; }
+    await put(target, value);
+  };
+  return release;
+}
+
+test('recovery: save-and-close keeps unsaved text on a failed flush and permits a retry', async () => {
+  const { page, store, dialogs, done, saved, key } = await openReply();
+  page.changeDraft('unsaved final edit');
+  store.flush = async () => { throw new Error('disk unavailable'); };
+  page.requestClose();
+  dialogs.at(-1).primaryButton.action();
+  await settle();
+  assert.equal(done.length, 0);
+  assert.equal(page.draft, 'unsaved final edit');
+  assert.match(page.error, /保存/);
+  store.flush = async () => {};
+  page.requestClose();
+  dialogs.at(-1).primaryButton.action();
+  await settle();
+  assert.equal(done.length, 1);
+  assert.equal(saved.get(key), 'unsaved final edit');
+});
+
+test('recovery: late autosave cannot recreate a discarded or submitted draft', async () => {
+  for (const action of ['discard', 'submit']) {
+    const { page, saved, store, key, done, dialogs } = await openReply();
+    const release = blockedWrite(store, key);
+    page.changeDraft('older');
+    const pending = page.saveDraft();
+    await settle();
+    if (action === 'discard') { page.requestClose(); dialogs.at(-1).secondaryButton.action(); }
+    const close = action === 'submit' ? page.submit() : Promise.resolve();
+    await settle();
+    release();
+    await Promise.all([pending, close]); await settle();
+    assert.equal(done.length, 1);
+    assert.equal(saved.has(key), false, action);
+    assert.equal(saved.has(draftRepository.draftMetadataKey(key)), false, action);
+  }
+});
+
+test('recovery: a rapid reopen reads the last saved revision, not an earlier in-flight autosave', async () => {
+  const { page, saved, store, key } = await openReply();
+  const release = blockedWrite(store, key);
+  page.changeDraft('older');
+  const pending = page.saveDraft();
+  await settle();
+  page.changeDraft('last before hide');
+  page.presentationHidden();
+  page.presentationShown();
+  await settle();
+  release();
+  await pending;
+  await settle();
+  assert.equal(saved.get(key), 'last before hide');
+  assert.equal(page.draft, 'last before hide');
+});
+
+test('recovery: an old leave dialog cannot discard or close a reopened second account', async () => {
+  const { page, session, dialogs, saved, done } = await openReply();
+  page.requestClose();
+  const stale = dialogs.at(-1);
+  session.user = { id: 8 }; session.revision++;
+  page.accountChanged();
+  const next = 'draft_8_100_0_0';
+  saved.set(next, 'second owner');
+  page.initialized = false;
+  await page.prepare();
+  stale.secondaryButton.action();
+  stale.primaryButton.action();
+  await settle();
+  assert.equal(done.length, 0);
+  assert.equal(saved.get(next), 'second owner');
+  assert.equal(page.draft, 'second owner');
+});
+
+test('recovery: forced sheet teardown during photo upload retains text and rejects the late upload', async () => {
+  const { page, key, saved, api, writes, done, selections } = await openReply();
+  const item = { id: 'a', uri: 'mock://photo', size: 2, name: 'a.png', mime: 'image/png' };
+  page.attachments = [item]; selections.set(key, page.attachments);
+  page.changeDraft('last before upload');
+  let finish;
+  page.attachmentBytes = async () => new ArrayBuffer(2);
+  api.uploadFile = () => new Promise(resolve => { finish = resolve; });
+  const result = page.submit();
+  await settle();
+  page.presentationHidden();
+  finish({ fileName: 'a.png', height: 2, width: 2, shortUrl: 'upload://mock' });
+  await result;
+  await settle();
+  assert.equal(saved.get(key), 'last before upload');
+  assert.equal(selections.get(key).length, 1);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(done, []);
+});
+
+test('recovery: late picker failure cannot overwrite the account change warning', async () => {
+  const { page, session, photos } = await openReply();
+  let fail;
+  photos.PhotoViewPicker = class { select() { return new Promise((_, reject) => { fail = reject; }); } };
+  const pending = page.chooseAttachment(true);
+  session.user = { id: 8 }; session.revision++;
+  page.accountChanged();
+  fail(new Error('previous owner file name'));
+  await pending;
+  assert.match(page.error, /账号已变化/);
+  assert.equal(page.topicTitle, '');
+  assert.equal(page.attachments.length, 0);
+});
+
+test('recovery: double submit and explicit retry after offline failure upload the photo once', async () => {
+  const { page, api, saved, key, done } = await openReply();
+  let uploads = 0, posts = 0;
+  page.attachments = [{ id: 'a', uri: 'mock://photo', name: 'a.png', mime: 'image/png', size: 2 }];
+  page.attachmentBytes = async () => new ArrayBuffer(2);
+  api.uploadFile = async () => { uploads++; return { fileName: 'a.png', width: 2, height: 2, shortUrl: 'upload://mock' }; };
+  api.createPost = async () => { if (++posts === 1) throw new Error('offline'); return { id: 501, topicId: 100, postNumber: 9, replyToPostNumber: 0 }; };
+  await Promise.all([page.submit(), page.submit()]);
+  assert.equal(uploads, 1); assert.equal(posts, 1);
+  assert.match(saved.get(key), /upload:\/\/mock/);
+  assert.equal(page.attachments.length, 0);
+  assert.match(page.error, /offline/);
+  assert.equal(done.length, 0);
+  await page.submit();
+  assert.equal(uploads, 1); assert.equal(posts, 2);
+  assert.equal(done.length, 1);
+  assert.equal(saved.has(key), false);
+});
+
+test('recovery: picker locks dismissal, cancellation is inert and a stale choice cannot enter another sheet', async () => {
+  const { page, photos, io, done, dialogs, writes } = await openReply();
+  let resolve;
+  let opened = 0;
+  io.OpenMode = { READ_ONLY: 1 };
+  io.open = async () => { opened++; return { fd: 4 }; };
+  photos.PhotoViewPicker = class { select() { return new Promise(finish => { resolve = finish; }); } };
+  const cancel = page.chooseAttachment(true);
+  page.requestClose();
+  await page.submit();
+  assert.equal(page.picking, true);
+  assert.deepEqual(done, []); assert.deepEqual(dialogs, []); assert.deepEqual(writes, []);
+  resolve({ photoUris: [] });
+  await cancel;
+  assert.equal(page.picking, false); assert.deepEqual(page.attachments, []);
+  const late = page.chooseAttachment(true);
+  const old = resolve;
+  page.presentationHidden();
+  page.presentationShown();
+  await settle();
+  const current = page.chooseAttachment(true);
+  old({ photoUris: ['mock://private/first.png'] });
+  await late;
+  assert.equal(opened, 0); assert.equal(page.picking, true);
+  resolve({ photoUris: [] });
+  await current;
+  assert.equal(page.picking, false);
+});
+
+test('recovery: photo selection is local through save and reopen and removal does not upload', async () => {
+  const { page, photos, io, saved, key, dialogs, writes } = await openReply();
+  const uri = 'mock://private/reader.png';
+  let closed = 0;
+  photos.PhotoViewPicker = class { async select() { return { photoUris: [uri] }; } };
+  Object.assign(io, { OpenMode: { READ_ONLY: 1 }, open: async () => ({ fd: 7 }), stat: async () => ({ size: 15 }),
+    close: async () => { closed++; } });
+  page.changeDraft('');
+  await page.chooseAttachment(true);
+  assert.equal(page.attachments.length, 1); assert.equal(closed, 1);
+  page.requestClose(); dialogs.at(-1).primaryButton.action();
+  await settle();
+  assert.ok(saved.has(key));
+  assert.equal(JSON.stringify([...saved]).includes(uri), false);
+  page.presentationShown(); await settle();
+  assert.equal(page.attachments[0].uri, uri);
+  page.removeAttachment(page.attachments[0].id);
+  page.presentationHidden(); page.presentationShown(); await settle();
+  assert.deepEqual(page.attachments, []);
+  assert.deepEqual(writes, []);
+});
+
+test('recovery: offline preparation preserves stored text until permission is rechecked', async () => {
+  const { page, api, saved, key, writes } = runtime();
+  const online = api.fetchTopic;
+  api.fetchTopic = async () => { throw new Error('offline'); };
+  page.presentationShown(); await settle();
+  assert.equal(page.permitted, false);
+  assert.equal(page.draftLoaded, false);
+  assert.equal(saved.get(key), 'previously saved draft');
+  await page.submit();
+  api.fetchTopic = online;
+  page.initialized = false;
+  await page.prepare();
+  assert.equal(page.draft, 'previously saved draft');
+  assert.equal(page.permitted, true);
+  assert.deepEqual(writes, []);
+});
+
+test('recovery: discard failure keeps the editor, and stale completion cannot clear a different owner', async () => {
+  const { page, store, session, saved, dialogs, done } = await openReply();
+  const remove = store.delete.bind(store);
+  store.delete = async () => { throw new Error('read only'); };
+  page.requestClose(); dialogs.at(-1).secondaryButton.action(); await settle();
+  assert.equal(done.length, 0); assert.match(page.error, /删除/);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  store.delete = async key => { await gate; await remove(key); };
+  page.requestClose(); dialogs.at(-1).secondaryButton.action(); await settle();
+  session.user = { id: 8 }; session.revision++; page.accountChanged();
+  const key = 'draft_8_100_0_0';
+  saved.set(key, 'owner 8');
+  page.initialized = false; await page.prepare();
+  release(); await settle();
+  assert.equal(page.draft, 'owner 8');
+  assert.equal(saved.get(key), 'owner 8'); assert.deepEqual(done, []);
+});
+
+async function openFloor({ edit=false, quote='', saved='' }={}) {
+  const state=runtime();
+  const {page,api}=state;
+  page.replyTo=7;
+  page.postId=edit?401:0;
+  page.initialQuote=quote;
+  state.key='draft_7_100_7_'+page.postId;
+  if (saved) state.saved.set(state.key,saved);
+  api.fetchTopic=async topicId=>({id:topicId,title:'主题 '+topicId,canReply:true});
+  api.fetchPosts=async()=>[{id:401,topicId:100,postNumber:7,canEdit:true}];
+  api.fetchPostRaw=async()=>'已公开的原文';
+  page.presentationShown(); await settle();
+  return state;
+}
+
+const floorQuote='[quote="reader, post:7, topic:100"]\n原楼层\n[/quote]';
+
+test('integrity: different topic on the same floor never submits the previous edit text', async () => {
+  const {page,saved}=await openFloor({edit:true});
+  page.changeDraft('第一篇的修改');
+  page.presentationHidden(); await settle();
+  page.topicId=101; page.postId=0;
+  page.presentationShown(); await settle();
+  assert.equal(page.draft,'');
+  assert.equal(page.initialRaw,'');
+  assert.equal(page.canSubmit,false);
+  assert.equal(saved.get('draft_7_100_7_401'),'第一篇的修改');
+});
+
+test('integrity: closing an unchanged edit creates no private copy of the published post', async () => {
+  const {page,saved,key}=await openFloor({edit:true});
+  page.requestClose(); await settle();
+  assert.equal(saved.has(key),false);
+  assert.equal(saved.has(draftRepository.draftMetadataKey(key)),false);
+});
+
+test('integrity: reopening the same quote leaves a saved quote and its whitespace unchanged', async () => {
+  const saved='手写段落  \n\n'+floorQuote+'\n\n';
+  const {page}=await openFloor({quote:floorQuote,saved});
+  assert.equal(page.draft,saved);
+});
+
+test('integrity: adding a quote preserves existing trailing Markdown and appends exactly once', async () => {
+  const saved='原有的 Markdown  \n\n\n';
+  const {page}=await openFloor({quote:floorQuote,saved});
+  assert.equal(page.draft,saved+floorQuote+'\n\n');
+});
+
+test('integrity: pasted text is queued for storage on background before the debounce timer fires', async () => {
+  const {page,saved,session,key,timers,writes}=await openFloor();
+  const pasted='仅在内存构造的文本\n\n🙂\n代码  ';
+  page.changeDraft(pasted);
+  session.foreground=false; page.previewForegroundChanged();
+  await settle();
+  assert.equal(saved.get(key),pasted);
+  assert.equal(timers.size,0);
+  assert.equal(writes.length,0);
+});
+
+test('integrity: a completed older flush never reports a newer draft as saved', async () => {
+  const {page,store,key}=await openFloor();
+  const release=blockedWrite(store,key);
+  page.changeDraft('第一稿'); const saving=page.saveDraft();
+  page.changeDraft('第二稿'); release(); await saving;
+  assert.notEqual(page.saveMessage,'草稿已保存在本机');
+  await page.saveDraft();
+  assert.equal(page.saveMessage,'草稿已保存在本机');
+});
+
+test('integrity: ambiguous or mismatched reply receipts cannot clear or redirect a draft', async () => {
+  for (const patch of [{topicId:101},{postNumber:0},{postNumber:2.5},{replyToPostNumber:8},{id:0}]) {
+    const {page,api,saved,key,writes,submitted,done}=await openFloor();
+    api.createPost=async(...values)=>{writes.push(values); return {id:888,topicId:100,postNumber:19,replyToPostNumber:7,...patch};};
+    page.changeDraft('有待确认的回复');
+    await page.submit(); await settle();
+    assert.equal(writes.length,1);
+    assert.equal(page.submissionSucceeded,false,JSON.stringify(patch));
+    assert.deepEqual(submitted,[]);
+    assert.deepEqual(done,[]);
+    assert.equal(saved.get(key),'有待确认的回复');
+    assert.match(page.error,/未确认|无法确认/);
+    page.presentationHidden(); await settle();
+    page.presentationShown(); await settle();
+    assert.equal(page.draft,'有待确认的回复');
+    assert.equal(writes.length,1);
+  }
+});
+
+test('integrity: a receipt for a different edit cannot delete the draft of the original floor', async () => {
+  for(const patch of [{id:402},{topicId:101},{postNumber:8}]) {
+    const {page,api,saved,key,submitted}=await openFloor({edit:true});
+    api.updatePost=async()=>({id:401,topicId:100,postNumber:7,...patch});
+    page.changeDraft('还没有确认的修改'); await page.submit();
+    assert.equal(saved.get(key),'还没有确认的修改');
+    assert.deepEqual(submitted,[]);
+  }
+});
+
+test('integrity: transient UI feedback failure cannot turn a confirmed reply into a retry', async () => {
+  const {page,api,done,submitted,saved,key}=await openFloor();
+  api.createPost=async()=>({id:888,topicId:100,postNumber:19,replyToPostNumber:7});
+  page.getUIContext=()=>({getPromptAction:()=>({showToast:()=>{throw new Error('host detached');}})});
+  page.changeDraft('确认成功'); await page.submit();
+  assert.deepEqual(submitted,[19]); assert.equal(done.length,1);
+  assert.equal(saved.has(key),false);
+});
+
+test('integrity: two topic reply drafts survive paste-close, reopen and an unknown result without automatic replay', async () => {
+  const {page,api,session,saved,dialogs,writes}=await openFloor();
+  const parts=['主题甲\n合成粘贴  ','主题乙\n🙂\n段落'];
+  for (let n=0;n<2;n++) {
+    if (n) { page.topicId=101; page.presentationShown(); await settle(); }
+    page.changeDraft(parts[n]); page.requestClose(); dialogs[n].primaryButton.action(); await settle();
+    assert.equal(saved.get('draft_7_'+(100+n)+'_7_0'),parts[n]);
+  }
+  page.topicId=100; page.presentationShown(); await settle();
+  assert.equal(page.draft,parts[0]);
+  api.createPost=async(...args)=>{writes.push(args); throw new cancellation.ForumApiError(cancellation.ForumErrorKind.UnknownResult,0,'回复结果未确认');};
+  await page.submit();
+  assert.equal(page.draft,parts[0]);
+  assert.match(page.error,/未确认/);
+  page.changeDraft('继续修改'); page.presentationHidden(); await settle();
+  page.presentationShown(); await settle();
+  assert.equal(page.draft,'继续修改'); assert.equal(writes.length,1);
+  assert.deepEqual(writes[0].slice(0,3),[100,parts[0],7]);
+  session.user={id:9}; session.revision++; page.accountChanged();
+  assert.equal(page.draft,''); assert.equal(saved.get('draft_7_100_7_0'),'继续修改');
+  assert.equal(saved.get('draft_7_101_7_0'),parts[1]);
+  assert.equal(writes.length,1);
+});
+
+test('integrity: a permission response for another topic or edit floor blocks the write and keeps the text', async () => {
+  for (const edit of [false,true]) {
+    const {page,api,saved,key,writes}=await openFloor({edit});
+    if (edit) {
+      api.fetchPosts=async()=>[{id:401,postNumber:8,topicId:100,canEdit:true}];
+      api.updatePost=async(...values)=>{writes.push(values); return {id:401,topicId:100,postNumber:7};};
+    } else {
+      api.fetchTopic=async()=>({id:101,title:'别的主题',canReply:true});
+    }
+    page.changeDraft('不应提交到别处'); await page.submit();
+    assert.equal(writes.length,0);
+    assert.equal(saved.get(key),'不应提交到别处');
+  }
+});
+
+function editorCallback(page, method) {
+  const component=source('pages/ComposerPage');
+  const line=component.split('\n').find(line=>line.includes('.onChange(') && line.includes('this.'+method+'(value)'));
+  assert.ok(line);
+  const binding=line.slice(line.indexOf('.onChange(')+10,line.indexOf(').id('));
+  const compiled=load('export function handler() {return '+binding+';}');
+  return compiled.handler.call(page);
+}
+test('integrity: old input callbacks cannot put private text back after the account changes', async () => {
+  const {page,session,saved}=runtime({creatingTopic:true});
+  page.presentationShown();await settle();
+  const handlers=['changeDraft','changeTags','changeTopicTitle'].map(name=>editorCallback(page,name));
+  session.user={id:9};session.revision++;page.accountChanged();
+  for(const handler of handlers) handler('旧输入');
+  assert.deepEqual([page.draft,page.tagsText,page.newTopicTitle],['','','']);
+  assert.equal(saved.has('draft_topic_9'),false);
+});
+test('integrity: a delayed paste callback from a dismissed sheet cannot overwrite another topic', async () => {
+  const {page,saved}=await openFloor();
+  const old=editorCallback(page,'changeDraft');
+  old('主题甲的回复');
+  page.presentationHidden();await settle();
+  page.topicId=101;page.presentationShown();await settle();
+  editorCallback(page,'changeDraft')('主题乙的回复');
+  old('主题甲的迟到输入');
+  page.presentationHidden();await settle();
+  assert.equal(saved.get('draft_7_100_7_0'),'主题甲的回复');
+  assert.equal(saved.get('draft_7_101_7_0'),'主题乙的回复');
+});
+
+test('integrity: a completed edit removes only the target while an undo removes its provisional copy', async () => {
+  for (const submit of [true,false]) {
+    const {page,api,saved,key,submitted,replyKey}=await openFloor({edit:true});
+    const body=editorCallback(page,'changeDraft');
+    body('临时改写'); await page.saveDraft();
+    assert.equal(saved.get(key),'临时改写');
+    if (submit) {
+      api.updatePost=async(id,raw)=>{assert.equal(id,401);assert.equal(raw,'临时改写');return {id,topicId:100,postNumber:7};};
+      await page.submit();assert.deepEqual(submitted,[7]);
+    } else {
+      body('已公开的原文');page.requestClose();await settle();
+      assert.deepEqual(submitted,[]);
+    }
+    assert.equal(saved.has(key),false);
+    assert.equal(saved.get(replyKey),'previously saved draft');
+  }
+});
+
+test('upgrade: closing an unchanged draft with an unavailable category preserves its stored snapshot', async () => {
+  for (const action of ['close', 'hide', 'account']) {
+    const savedDraft = JSON.stringify({ version: 1, title: '', categoryId: 4, tags: '', raw: '' });
+    const { page, permissions, session, saved, key, writes, puts } = runtime({ creatingTopic: true, savedDraft });
+    permissions.categories = [{ id: 9, name: '不同分类' }];
+    page.presentationShown(); await settle();
+    assert.equal(page.categoryId, 0);
+    assert.equal(page.canSubmit, false);
+    page.changeTopicTitle(''); page.changeTags('');
+    if (action === 'close') page.requestClose();
+    if (action === 'hide') page.presentationHidden();
+    if (action === 'account') { session.user = { id: 70 }; session.revision++; page.accountChanged(); }
+    await settle();
+    assert.equal(saved.get(key), savedDraft, action);
+    assert.equal(saved.has('draft_topic_70'), false);
+    assert.deepEqual(puts, []);
+    assert.deepEqual(writes, []);
+  }
+});
+
+test('upgrade: temporarily unavailable categories cannot replace a restored draft until the user edits it', async () => {
+  const { page, permissions, saved, key } = runtime({ creatingTopic: true });
+  const original = saved.get(key);
+  permissions.categories = [{ id: 9, name: '其他分类' }];
+  page.presentationShown(); await settle();
+  assert.equal(page.categoryId, 0);
+  assert.equal(await page.saveDraft(), true);
+  assert.equal(saved.get(key), original);
+  page.changeCategory(0); page.changeDraft('新的本机文字');
+  await page.saveDraft();
+  const next = JSON.parse(saved.get(key));
+  assert.equal(next.categoryId, 9);
+  assert.equal(next.raw, '新的本机文字');
+});
+
+test('cross review: a reply receipt cannot identify the original post, the parent or an earlier floor', async () => {
+  for (const number of [1, 6, 7]) {
+    const { page, api, saved, key, submitted, done } = await openFloor();
+    api.createPost = async () => ({ id: 401, topicId: 100, postNumber: number, replyToPostNumber: 7 });
+    page.changeDraft('retain my unconfirmed reply');
+    await page.submit();
+    assert.deepEqual([submitted, done], [[], []], String(number));
+    assert.equal(saved.get(key), 'retain my unconfirmed reply');
+    assert.match(page.error, /未确认/);
+  }
+});
+
+test('independent QA: a first floor cannot acknowledge a new top-level reply; the next valid receipt can', async () => {
+  const {page,api,done,submitted,saved,key}=runtime();
+  page.presentationShown();
+  await settle();
+  page.changeDraft('reply without a parent');
+  api.createPost=async()=>({id:777,topicId:100,postNumber:1,replyToPostNumber:0});
+  await page.submit();
+  assert.deepEqual(submitted,[]);
+  assert.equal(done.length,0);
+  assert.equal(saved.get(key),'reply without a parent');
+  api.createPost=async()=>({id:778,topicId:100,postNumber:2,replyToPostNumber:0});
+  await page.submit();
+  assert.deepEqual(submitted,[2]);
+  assert.equal(done.length,1);
+  assert.equal(saved.has(key),false);
 });

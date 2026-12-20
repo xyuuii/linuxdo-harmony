@@ -54,7 +54,7 @@ function runtime() {
     ForumErrorKind: { VerificationRequired: 'verification', AuthenticationRequired: 'authentication' },
     setInterval: callback => { const id = ++nextTimer; timers.set(id, callback); return id; },
     clearInterval: id => { timers.delete(id); },
-    forumApi: { fetchTopicFeed: (filter, page, token, options) => fetch(filter, page, token, options),
+    forumApi: { getSessionGeneration: () => 1, fetchTopicFeed: (filter, page, token, options) => fetch(filter, page, token, options),
       fetchCategoryTopics: (_, __, page, token) => fetch('category', page, token),
       fetchCategories: () => new Promise((resolve, reject) => { categoryRequests.push({ resolve, reject }); }) }
   });
@@ -384,4 +384,259 @@ test('opening a feed item honors actual first-unread progress and the reading pr
   feed.appearance.openAtUnread = false;
   feed.openItem(topic);
   assert.deepEqual(opened, [[10, 7], [10, 1]]);
+});
+
+test('unread badges use server counts and never infer an unread quantity from sparse floor numbers', () => {
+  const summarize = fields => presentation.topicRowSummary({ ...item(5),
+    topic: { ...item(5).topic, tags: [], unseen: false, replyCount: 6, ...fields } });
+  assert.equal(summarize({}).finished, false);
+  assert.equal(summarize({ lastReadPostNumber: 8, postsCount: 8 }).finished, false);
+  assert.equal(summarize({ lastReadPostNumber: 8, highestPostNumber: 8 }).finished, true);
+  assert.equal(summarize({ unseen: true }).badge, '新');
+  const sparse = { lastReadPostNumber: 7, highestPostNumber: 30, postsCount: 10 };
+  assert.equal(summarize(sparse).badge, '读至 #7');
+  assert.equal(summarize({ ...sparse, unreadPosts: 2 }).badge, '2 未读');
+  assert.equal(summarize({ ...sparse, unreadPosts: 1002 }).badge, '999+ 未读');
+  assert.match(summarize({ ...sparse, unreadPosts: 1002 }).accessible, /1002 条未读/);
+  assert.equal(summarize({ lastReadPostNumber: 0, highestPostNumber: 0 }).finished, false);
+});
+
+test('visible tags are deduplicated and folded while the spoken label keeps the remaining names and status', () => {
+  const original = { ...item(6, true), category: { name: '开发调优' },
+    topic: { ...item(6, true).topic, tags: ['开发调优', '#ArkTS', 'arkts', '鸿蒙', '  ', '开源', '工具'], replyCount: 5 } };
+  const summary = presentation.topicRowSummary(original);
+  assert.equal(summary.metadata, '开发调优 · ArkTS · 鸿蒙');
+  assert.equal(summary.otherTags, 2);
+  assert.match(summary.accessible, /置顶，Topic 6，新话题/);
+  assert.match(summary.accessible, /开源、工具/);
+  assert.match(summary.accessible, /u6，5 条回复/);
+  assert.equal(original.topic.tags.length, 7);
+});
+
+test('compact pinned entries preserve first-unread routing and ignore a removed entry', () => {
+  const { feed } = runtime();
+  const opened = [];
+  feed.onOpenTopic = (...args) => opened.push(args);
+  const pinned = item(8, true);
+  Object.assign(pinned.topic, { lastReadPostNumber: 14, highestPostNumber: 50 });
+  feed.items = [item(7), pinned];
+  feed.appearance.openAtUnread = true;
+  feed.openPinned(8);
+  feed.appearance.openAtUnread = false;
+  feed.openPinned(8);
+  feed.openPinned(7);
+  feed.items = [];
+  feed.openPinned(8);
+  assert.deepEqual(opened, [[8, 15], [8, 1]]);
+});
+
+test('a queued neighbor loses its speculative status on selection, while a pull is interactive', async () => {
+  const { createFeed, requests } = runtime();
+  const page = createFeed(1, false, true);
+  page.appear();
+  const queued = page.queuedRead;
+  assert.equal(queued.prefetch, true);
+  policy(page, true, true);
+  assert.equal(queued.prefetch, false);
+  assert.equal(requests.length, 1);
+  await finish(requests[0], [item(11)]);
+  page.refreshFromPull();
+  assert.equal(page.queuedRead.interactive, true);
+  await finish(requests[1], [item(12)]);
+  assert.equal(page.queuedRead, undefined);
+});
+
+const retryButton = page => page.retryAction();
+
+async function failedHome(kind = 'network') {
+  const state = runtime();
+  const { feed, requests, ForumApiError } = state;
+  feed.immersiveTop = true;
+  feed.appearance.autoRefresh = true;
+  feed.appear();
+  requests[0].reject(Object.assign(new ForumApiError('fixture failure'), { kind }));
+  await flush();
+  return state;
+}
+
+test('reconnect: duplicate taps, native pull and refresh signal share one explicit retry', async () => {
+  const { feed, requests } = await failedHome();
+  const retry = retryButton(feed);
+  retry(); retry();
+  feed.refreshFromPull();
+  feed.refreshTopSignal++; feed.refreshLatestFromTop();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].token.cancelled, false);
+  assert.equal(feed.retrying, true);
+  assert.equal(feed.queuedRead.interactive, true);
+  await finish(requests[1], [item(7)]);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(ids(feed), [7]);
+  assert.equal(feed.error, '');
+  assert.equal(feed.retrying, false);
+  retry();
+  assert.equal(requests.length, 2);
+});
+
+test('reconnect: stale error actions cannot run on another account, page or superseding failure', async () => {
+  const { feed, requests, ForumApiError } = await failedHome();
+  const old = retryButton(feed);
+  feed.ownerId = 18;
+  feed.onReload();
+  requests[1].reject(new ForumApiError('new owner'));
+  await flush();
+  old();
+  assert.equal(requests.length, 2);
+  const retry = retryButton(feed);
+  policy(feed, false, true);
+  retry();
+  assert.equal(requests.length, 2);
+  policy(feed, true, true);
+  retryButton(feed)();
+  assert.equal(requests.length, 3);
+  requests[2].reject(new ForumApiError('third failure'));
+  await flush();
+  retry();
+  assert.equal(requests.length, 3);
+});
+
+test('reconnect: returning to foreground alone never retries network, authentication or server failures', async () => {
+  for (const kind of ['network','timeout','authentication','verification','forbidden','rate_limited','rejected','cancelled']) {
+    const { feed, requests, timers } = await failedHome(kind);
+    const tick = [...timers.values()][0];
+    feed.foreground = false; feed.foregroundChanged();
+    tick(); retryButton(feed)(); feed.refreshFromPull();
+    feed.refreshTopSignal++; feed.refreshLatestFromTop();
+    feed.foreground = true; feed.foregroundChanged();
+    for (const callback of [...timers.values()]) callback();
+    assert.equal(requests.length, 1, kind);
+    assert.equal(feed.error, 'fixture failure');
+    if (['authentication', 'verification'].includes(kind)) {
+      retryButton(feed)();
+      assert.equal(requests.length, 1);
+      assert.equal(feed.needsVerification, true);
+    }
+  }
+});
+
+test('reconnect: leaving the foreground or active list cancels the retry, with no silent restart', async () => {
+  for (const reason of ['background', 'neighbor', 'detach']) {
+    const { feed, requests } = await failedHome();
+    retryButton(feed)();
+    if (reason === 'background') { feed.foreground = false; feed.foregroundChanged(); }
+    if (reason === 'neighbor') policy(feed, false, true);
+    if (reason === 'detach') feed.disappear();
+    assert.equal(requests[1].token.cancelled, true, reason);
+    await finish(requests[1], [item(91)]);
+    if (reason === 'background') { feed.foreground = true; feed.foregroundChanged(); }
+    if (reason === 'neighbor') policy(feed, true, true);
+    if (reason === 'detach') feed.appear();
+    assert.deepEqual(ids(feed), []);
+    assert.equal(requests.length, 2, reason);
+    assert.equal(feed.error, 'fixture failure');
+    retryButton(feed)();
+    await finish(requests[2], [item(8)]);
+    assert.deepEqual(ids(feed), [8]);
+  }
+});
+
+test('reconnect: retry preserves refresh versus pagination even with old rows on screen', async () => {
+  for (const reset of [true,false]) {
+    const { feed, requests, ForumApiError } = runtime();
+    feed.appear(); await finish(requests[0], [item(1)]);
+    if (reset) feed.refreshFromPull(); else feed.loadNextPage();
+    requests[1].reject(new ForumApiError('offline')); await flush();
+    retryButton(feed)();
+    assert.equal(requests[2].page, reset ? 0 : 1);
+    assert.deepEqual(ids(feed), [1]);
+    await finish(requests[2], [item(2)]);
+    assert.deepEqual(ids(feed), reset ? [2] : [1,2]);
+  }
+});
+
+test('reconnect: a queued refresh never replays a failed request automatically', async () => {
+  const { feed, requests, ForumApiError } = runtime();
+  feed.appear();
+  feed.refreshTopSignal++; feed.refreshLatestFromTop();
+  requests[0].reject(Object.assign(new ForumApiError('verify'), { kind:'verification' }));
+  await flush();
+  assert.equal(requests.length, 1);
+  assert.equal(feed.needsVerification, true);
+  assert.equal(feed.pendingTopRefresh, false);
+});
+
+function endpointChanged(page) {
+  // Earlier versions delivered resolver changes as a full data reload.
+  if(page.connectionChanged) page.connectionChanged();
+  else page.onReload();
+}
+
+test('connection: the selected healthy feed remains readable during endpoint revalidation',async()=>{
+  const {feed,requests}=runtime();
+  feed.appear();await finish(requests[0],[item(7)]);
+  endpointChanged(feed);
+  assert.equal(requests.length,2);
+  assert.deepEqual(ids(feed),[7]);
+  assert.equal(feed.busy,true);
+  await finish(requests[1],[item(9)]);
+  assert.deepEqual(ids(feed),[9]);
+});
+
+test('connection: neither a new account nor an authorization failure may retain previous feed data',async()=>{
+  for(const kind of ['owner','session','authentication','verification','forbidden','network']) {
+    const {feed,requests,ForumApiError}=runtime();
+    feed.appear();await finish(requests[0],[item(7)]);
+    if(kind==='owner') feed.ownerId=22;
+    if(kind==='session') feed.loadedSession=55;
+    endpointChanged(feed);
+    if(kind==='owner'||kind==='session') assert.deepEqual(ids(feed),[]);
+    requests[1].reject(Object.assign(new ForumApiError('denied'),{kind}));await flush();
+    assert.deepEqual(ids(feed),[]);
+    assert.equal(feed.loaded,false);
+    assert.equal(feed.error,'denied');
+    assert.equal(requests.length,2);
+  }
+});
+
+test('connection: interrupted first page still starts over on a new endpoint, and explicit reload clears rows',async()=>{
+  const {feed,requests}=runtime();
+  feed.appear(); endpointChanged(feed);
+  assert.equal(requests[0].token.cancelled,true);
+  await finish(requests[0],[item(1)]);await finish(requests[1],[item(2)]);
+  assert.deepEqual(ids(feed),[2]);
+  feed.onReload();assert.deepEqual(ids(feed),[]);
+});
+
+test('cross review: a cancelled endpoint check cannot leave old rows validated on return', async () => {
+  for (const detach of [false, true]) {
+    const { feed, requests } = runtime();
+    feed.appear(); await finish(requests[0], [item(7)]);
+    feed.connectionVersion++;
+    feed.connectionChanged();
+    assert.deepEqual(ids(feed), [7]);
+    if (detach) feed.disappear(); else policy(feed, false);
+    assert.equal(requests[1].token.cancelled, true);
+    await finish(requests[1], [item(8)]);
+    if (detach) feed.appear(); else policy(feed, true);
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2].page, 0);
+    await finish(requests[2], [item(9)]);
+    assert.deepEqual(ids(feed), [9]);
+  }
+});
+
+test('independent QA: failed DNS result after leaving the tab cannot block a fresh retry', async () => {
+  const { feed, requests, ForumApiError } = runtime();
+  feed.appear();
+  await finish(requests[0],[item(71)]);
+  endpointChanged(feed);
+  policy(feed,false);
+  requests[1].reject(new ForumApiError('stale endpoint'));
+  await flush();
+  policy(feed,true);
+  assert.equal(requests.length,3);
+  assert.equal(feed.error,'');
+  assert.equal(requests[2].page,0);
+  await finish(requests[2],[item(26)]);
+  assert.deepEqual(ids(feed),[26]);
 });

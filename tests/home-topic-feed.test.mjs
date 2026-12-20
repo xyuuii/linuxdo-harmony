@@ -277,3 +277,24 @@ test('switching account discards private taxonomy names and scope without resett
   assert.equal(feed.showTaxonomy, false);
   assert.equal(feed.filterIndex, 2);
 });
+
+test('pin drawer follows the latest saved floor, closes on switch and ignores stale taps', () => {
+  const { feed } = runtime();
+  const opened = [];
+  const pin = { id: 42, floor: 37, title: '长帖' };
+  const owners = [];
+  feed.ownerId = 7;
+  feed.pins = { load: owner => owners.push(owner), find: (owner, id) => owner === 7 && id === 42 ? pin : undefined };
+  feed.onOpenTopic = (id, number) => opened.push([id, number]);
+  feed.showPins = true;
+  feed.openPin({ ...pin, floor: 17 });
+  assert.equal(feed.showPins, false);
+  assert.deepEqual(opened, [[42, 37]]);
+  feed.showPins = true;
+  feed.ownerId = 8;
+  feed.accountChanged();
+  assert.equal(feed.showPins, false);
+  assert.deepEqual(owners, [8]);
+  feed.openPin(pin);
+  assert.equal(opened.length, 1);
+});

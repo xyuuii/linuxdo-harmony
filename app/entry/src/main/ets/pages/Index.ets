@@ -1,3 +1,5 @@
+import { preferences } from '@kit.ArkData';
+import { TopicPins } from '../services/TopicPins';
 import { HdsNavigation, HdsTabs, HdsTabsController } from '@kit.UIDesignKit';
 import { SymbolGlyphModifier, window, KeyboardAvoidMode as UIKeyboardAvoidMode } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
@@ -40,6 +42,7 @@ class ForumRoute {
   creatingTopic: boolean = false;
   topicId: number = 0;
   @Trace postNumber: number = 1;
+  onNoticeViewed: (topicId: number, floor: number) => void = (): void => {};
   @Trace replyRevision: number = 0;
   replyTo: number = 0;
   postId: number = 0;
@@ -59,9 +62,12 @@ class ForumRoute {
 struct Index {
   @Env(SystemProperties.WINDOW_AVOID_AREA) windowAreas: window.UIEnvWindowAvoidAreaInfoVP;
   @Local appearance: AppearanceSettings = loadAppearanceSettings();
+  @Local pins: TopicPins = new TopicPins((): Promise<preferences.Preferences> =>
+    preferences.getPreferences(this.getUIContext().getHostContext() as common.UIAbilityContext, { name: 'forum_topic_pins_v1' }));
   @Local currentIndex: number = 0;
   @Local paths: NavPathStack = new NavPathStack();
   @Local dataVersion: number = 0;
+  @Local connectionVersion: number = 0;
   @Local dns: ForumDnsSettings = forumDns;
   @Local draftsRevision: number = 0;
   @Local latestRefreshSignal: number = 0;
@@ -160,7 +166,7 @@ struct Index {
   }
 
   private refreshAfterDnsChange(): void {
-    this.dataVersion++;
+    this.connectionVersion++;
     if (!this.showBrowser && !this.showAuthPopup) { void forumSession.refresh(); }
   }
 
@@ -186,11 +192,12 @@ struct Index {
     this.paths.pushPath({ name: name, param: route });
   }
 
-  private openTopic(id: number, postNumber: number): void {
+  private openTopic(id: number, postNumber: number, viewed?: (topicId: number, floor: number) => void): void {
     if (!Number.isSafeInteger(id) || id <= 0) { return; }
     this.resetNavigation();
     const route: ForumRoute = new ForumRoute();
     route.topicId = id; route.postNumber = Math.max(1, postNumber);
+    if (viewed) { route.onNoticeViewed = viewed; }
     this.pushRoute('topic', route);
   }
 
@@ -458,7 +465,8 @@ struct Index {
   @Builder
   destination(name: string, param: Object) {
     if (name === 'topic') {
-      TopicPage({ topicId: (param as ForumRoute).topicId,
+      TopicPage({ pins: this.pins, topicId: (param as ForumRoute).topicId,
+        onNoticeViewed: (param as ForumRoute).onNoticeViewed,
         foreground: forumSession.foreground, readerCovered: this.showComposer || this.showBrowser || this.showAuthPopup,
         postNumber: (param as ForumRoute).postNumber, reloadSignal: (param as ForumRoute).replyRevision,
         topInset: this.topInset, bottomInset: this.bottomInset,
@@ -488,19 +496,20 @@ struct Index {
         TopicFeed({ title: (param as ForumRoute).categoryName, categoryId: (param as ForumRoute).categoryId,
           categorySlug: (param as ForumRoute).categorySlug, appearance: this.appearance,
           bottomInset: this.bottomInset,
-          reloadSignal: this.dataVersion + forumSession.revision,
+          reloadSignal: this.dataVersion + this.connectionVersion + forumSession.revision,
           onOpenTopic: (id: number, number: number): void => { this.openTopic(id, number); }, onVerify: (): void => { this.openBrowser(); } })
       }.title((param as ForumRoute).categoryName).padding({ top: this.topInset }).backgroundColor($r('app.color.page_background'))
     } else if (name === 'tag') {
       NavDestination() {
         TopicFeed({ tagName: (param as ForumRoute).tagName, appearance: this.appearance,
-          bottomInset: this.bottomInset, reloadSignal: this.dataVersion + forumSession.revision,
+          bottomInset: this.bottomInset, reloadSignal: this.dataVersion + this.connectionVersion + forumSession.revision,
           onOpenTopic: (id: number, number: number): void => { this.openTopic(id, number); },
           onVerify: (): void => { this.openBrowser(); } })
       }.title('# ' + (param as ForumRoute).tagName).padding({ top: this.topInset }).backgroundColor($r('app.color.surface'))
     } else if (name === 'search-topic') {
       NavDestination() {
         SearchPage({ topicScopeId: (param as ForumRoute).topicId, appearance: this.appearance,
+          reloadSignal: forumSession.revision,
           topInset: 0, bottomInset: this.bottomInset,
           onOpenTopic: (id: number, postNumber: number): void => { this.openTopic(id, postNumber); },
           onVerify: (): void => { this.openBrowser(); } })
@@ -552,7 +561,8 @@ struct Index {
       HdsNavigation(this.paths) {
         HdsTabs({ controller: this.controller, index: this.currentIndex }) {
           TabContent() {
-            HomeTopicFeed({ appearance: this.appearance, reloadSignal: this.dataVersion,
+            HomeTopicFeed({ pins: this.pins, appearance: this.appearance, reloadSignal: this.dataVersion,
+              connectionVersion: this.connectionVersion,
               ownerId: forumSession.user?.id ?? 0,
               barsCollapsed: this.navigationCollapsed,
               refreshTopSignal: this.latestRefreshSignal,
@@ -561,7 +571,7 @@ struct Index {
                 this.readNavigationScroll(0, offset, state, source, atTop);
               },
               active: this.currentIndex === 0 && this.mainPageVisible && !this.showBrowser && this.paths.size() === 0,
-              onOpenTopic: (id: number, number: number): void => { this.openTopic(id, number); },
+              onOpenTopic: (id: number, number: number): void => { if (this.mainPageVisible) { this.openTopic(id, number); } },
               onVerify: (): void => { this.openBrowser(); }, onNewTopic: (): void => { this.openNewTopic(); },
               onCategories: (): void => {
                 this.resetNavigation(); this.currentIndex = 1; this.controller.changeIndex(1);
@@ -571,7 +581,7 @@ struct Index {
           }.height('100%')
             .tabBar(new BottomTabBarStyle({ normal: new SymbolGlyphModifier($r('sys.symbol.message')) }, '话题'))
           TabContent() {
-            CategoriesPage({ reloadSignal: this.dataVersion + forumSession.revision,
+            CategoriesPage({ reloadSignal: this.dataVersion + this.connectionVersion + forumSession.revision, ownerId: forumSession.user?.id ?? 0,
               topInset: this.topInset, bottomInset: this.bottomInset,
               appearance: this.appearance,
               active: this.currentIndex === 1 && this.mainPageVisible && !this.showBrowser && this.paths.size() === 0,
@@ -587,7 +597,7 @@ struct Index {
           }.height('100%')
             .tabBar(new BottomTabBarStyle({ normal: new SymbolGlyphModifier($r('sys.symbol.square_grid_2x2')) }, '目录'))
           TabContent() {
-            SearchPage({ reloadSignal: this.dataVersion + forumSession.revision,
+            SearchPage({ reloadSignal: this.dataVersion + this.connectionVersion + forumSession.revision,
               active: this.currentIndex === 2 && this.mainPageVisible && !this.showBrowser && this.paths.size() === 0,
               appearance: this.appearance,
               topInset: this.topInset, bottomInset: this.bottomInset,
@@ -606,7 +616,10 @@ struct Index {
               onReadScroll: (offset: number, state: ScrollState, source: ScrollSource): void => {
                 this.readNavigationScroll(3, offset, state, source);
               },
-              onOpenTopic: (id: number, number: number): void => { this.openTopic(id, number); },
+              onOpenTopic: (id: number, number: number, viewed: (topicId: number, floor: number) => void): void => {
+                if (this.currentIndex === 3 && this.mainPageVisible && !this.showBrowser && !this.showAuthPopup &&
+                  this.paths.size() === 0) { this.openTopic(id, number, viewed); }
+              },
               onLogin: (): void => { this.openLogin(); } })
           }.height('100%')
             .tabBar(new BottomTabBarStyle({ normal: new SymbolGlyphModifier($r('sys.symbol.bell')) }, '消息'))

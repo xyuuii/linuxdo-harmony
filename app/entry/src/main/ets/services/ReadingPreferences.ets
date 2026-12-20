@@ -1,5 +1,9 @@
 import { TopicFeedFilter, TopicFeedFilterOption, topicFeedFilters } from '../models/ForumModels';
 
+// Constrain the reading column, not the scrollable surface or navigation stack.
+export const TOPIC_COLUMN_WIDTH: number = 720;
+export const FEED_SIDE_PADDING: number = 14;
+
 /** Stored values use the server filter names so a reordered control remains compatible. */
 export function defaultTopicFeedIndex(feed: string): number {
   const index: number = topicFeedFilters.findIndex((option: TopicFeedFilterOption): boolean => option.value === feed);

@@ -50,7 +50,7 @@ const richSource = source('components/RichPostContent');
 const topicSource = source('pages/TopicPage');
 const rich = load(withoutImports(extract(richSource, 'export interface PostInline', '@ComponentV2')));
 const tree = load(extract(topicSource, 'export interface TopicTreeRow', 'class TopicRowsSource'));
-const links = load(extract(topicSource, 'interface TopicLink', '@ComponentV2'));
+const links = load(source('services/TopicLink'));
 const cancellation = load(extract(source('services/ForumApi'), 'export enum ForumErrorKind', 'export interface BrowserRequest'));
 
 test('cooked content preserves headings, inline styles, quotes, code, lists, pictures and links', () => {
@@ -295,9 +295,9 @@ function composerRuntime() {
   // for each fixture. Native preferences and file-picker access stay forbidden.
   const draftRepository = load(withoutImports(source('services/DraftRepository')));
   const api = {
-    async fetchTopic(...args) { calls.push({ method: 'fetchTopic', args }); return { canReply: true }; },
+    async fetchTopic(...args) { calls.push({ method: 'fetchTopic', args }); return { id: args[0], canReply: true }; },
     async fetchPosts(...args) { calls.push({ method: 'fetchPosts', args }); return []; },
-    async createPost(...args) { calls.push({ method: 'createPost', args }); return { postNumber: 23 }; },
+    async createPost(...args) { calls.push({ method: 'createPost', args }); return { id: 8023, topicId: args[0], postNumber: 23 }; },
     async updatePost(...args) { calls.push({ method: 'updatePost', args }); return { postNumber: 1 }; },
     async uploadFile(...args) {
       calls.push({ method: 'uploadFile', args });
@@ -378,4 +378,29 @@ test('a successful post remains successful when local draft cleanup fails and ca
   assert.equal(composer.submitting, false);
   await composer.submit();
   assert.equal(calls.filter(call => call.method === 'createPost').length, 1);
+});
+
+test('shared topic parser preserves valid slug links and rejects malformed IDs, hosts, extra paths and floors', () => {
+  for (const url of ['HTTPS://www.linux.do:443/t/long-topic/42/7/', 'https://linux.do/t/长帖/42/7',
+    'https://linux.do/t/2026-dev/42/7',
+    'https://linux.do/t/42/7?u=example', 'https://linux.do/t/topic/42/7#x']) {
+    assert.deepEqual(links.parseTopicLink(url), { id: 42, number: 7 });
+  }
+  assert.deepEqual(links.parseTopicLink('https://linux.do/t/42/'), { id: 42, number: 1 });
+  for (const url of ['http://linux.do/t/42', 'https://linux.do.evil.test/t/42', 'https://user@linux.do/t/42',
+    'https://linux.do:444/t/42', 'https://linux.do/t/0/1', 'https://linux.do/t/1e4/2', 'https://linux.do/t/42/2.5',
+    'https://linux.do/t/42/7/more', 'https://linux.do/t/42//7', 'https://linux.do/t/42/9007199254740992',
+    'https://linux.do/t/topic/9007199254740992', 'https://linux.do/t/42/0', 'https://linux.do/t/42/7 more']) {
+    assert.equal(links.parseTopicLink(url), undefined, url);
+  }
+});
+
+test('cross review: date slugs retain the exact topic and floor without forwarding the share query', () => {
+  for (const slug of ['2026-12-20', '123_456', '2026-3d']) {
+    assert.deepEqual(links.parseTopicLink('https://linux.do/t/' + slug + '/42/7?u=guest#reply'),
+      { id: 42, number: 7 }, slug);
+  }
+  for (const slug of ['1e4', '0x20', '2.5', '12-']) {
+    assert.equal(links.parseTopicLink('https://linux.do/t/' + slug + '/42/7'), undefined, slug);
+  }
 });

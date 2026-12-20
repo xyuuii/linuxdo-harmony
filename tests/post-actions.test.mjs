@@ -100,7 +100,7 @@ test('the native dismiss event releases the share listener and restores the cove
 
 const pageSource = source('pages/TopicPage');
 const helpersStart = pageSource.indexOf('function postWithBoosts(');
-const helpersEnd = pageSource.indexOf('interface TopicLink', helpersStart);
+const helpersEnd = pageSource.indexOf('const POST_ATTACHMENT_EXTENSIONS', helpersStart);
 const actionsStart = pageSource.indexOf('  private async quotePost(');
 const actionsEnd = pageSource.indexOf('  private async react(', actionsStart);
 const mergeStart = pageSource.indexOf('  private mergePosts(');
@@ -130,7 +130,7 @@ function readerActions({ create = async () => 81, remove = async () => {}, readP
   });
   const page = new exports.PostActionsHarness();
   const mergeProduction = page.mergePosts.bind(page);
-  Object.assign(page, { topicId: 42, topic: { title: 'Fixture topic', canReply: true }, generation: 4, writeBusy: false,
+  Object.assign(page, { topicId: 42, topicOwnerId: 7, topic: { id: 42, title: 'Fixture topic', canReply: true }, generation: 4, writeBusy: false,
     hidden: false, error: '', posts: [], rebuild: () => {}, signedIn: () => true, syncReadingContext: () => {},
     session: { user: { id: 7 }, bookmarksRevision: 0 }, onQuote: (...args) => { quotes.push(args); },
     startWrite: () => token, endWrite: () => { page.writeBusy = false; },
@@ -253,19 +253,55 @@ test('post-card author and response summaries use real metadata and count positi
 test('copy confirms only the completed clipboard write and opening a share panel never claims content was sent', async () => {
   let release;
   const copying = readerActions({ copy: () => new Promise(resolve => { release = resolve; }) });
+  copying.page.posts = [basePost];
   const pending = copying.page.copyLink(basePost);
   assert.equal(copying.messages.length, 0);
   release(); await pending;
   assert.deepEqual(copying.messages, ['楼层链接已复制']);
   assert.deepEqual(copying.calls[0], ['copy', 42, 7]);
-  const sharing = readerActions(); await sharing.page.sharePost(basePost);
+  const sharing = readerActions();
+  sharing.page.posts = [basePost];
+  await sharing.page.sharePost(basePost);
   assert.equal(sharing.messages.length, 0);
   assert.deepEqual(sharing.calls[0].slice(2, 6), [42, 7, 'Fixture topic', 'post_more_71']);
   assert.equal(typeof sharing.calls[0][6], 'function');
   const failing = readerActions({ copy: async () => { throw new Error('fixture denied'); },
     share: async () => { throw new Error('fixture unavailable'); } });
+  failing.page.posts = [basePost];
   await failing.page.copyLink(basePost); await failing.page.sharePost(basePost);
   assert.match(failing.messages[0], /未完成/); assert.match(failing.messages[1], /无法打开分享面板/);
+});
+
+test('link actions drop callbacks from a removed post, another account, or an unloaded topic', async () => {
+  for (const change of [p => { p.posts = []; }, p => { p.topicOwnerId = 9; },
+    p => { p.topic = undefined; }, p => { p.topic.id = 99; }, p => { p.session.loading = true; }]) {
+    const rt = readerActions();
+    Object.assign(rt.page, { topicOwnerId: 7, topic: { id: 42, title: 'Fixture topic' }, posts: [basePost] });
+    change(rt.page);
+    await rt.page.copyLink(basePost);
+    await rt.page.sharePost(basePost);
+    assert.deepEqual(rt.calls, []);
+  }
+});
+
+test('a late share failure cannot release a newer panel after the destination changed', async () => {
+  const first = Promise.withResolvers();
+  let attempts = 0;
+  const rt = readerActions({ share: async () => { if (++attempts === 1) { await first.promise; } } });
+  Object.assign(rt.page, { topicOwnerId: 7, topic: { id: 42, title: 'Fixture topic' }, posts: [basePost] });
+  const old = rt.page.sharePost(basePost);
+  await rt.page.sharePost(basePost);
+  assert.equal(rt.calls.length, 1, 'The same open panel must not be presented twice.');
+  rt.page.generation++;
+  rt.page.sharingPanelOpen = false;
+  await rt.page.sharePost(basePost);
+  assert.equal(rt.page.sharingPanelOpen, true);
+  first.reject(new Error('old cancelled'));
+  await old;
+  assert.equal(rt.page.sharingPanelOpen, true);
+  rt.calls[1][6]();
+  assert.equal(rt.page.sharingPanelOpen, false);
+  assert.deepEqual(rt.messages, []);
 });
 
 test('quote reply inserts the real raw post and floor identity into a local draft without posting', async () => {
@@ -297,4 +333,13 @@ test('quote preparation respects reply permission and discards stale, covered-na
   const failure = readerActions({ readRaw: async () => { throw new Error('Fixture original unavailable'); } });
   await failure.page.quotePost(basePost);
   assert.equal(failure.quotes.length, 0); assert.deepEqual(failure.messages, ['Fixture original unavailable']);
+});
+
+test('integrity: a stale quote source cannot become a different topic’s reply target', async () => {
+  const { page,calls,quotes }=readerActions();
+  const foreign={...basePost,topicId:99,raw:'不是当前话题的原文',username:'reader'};
+  await page.quotePost(foreign);
+  await page.quotePost({...foreign,raw:''});
+  assert.equal(quotes.length,0);
+  assert.equal(calls.length,0);
 });

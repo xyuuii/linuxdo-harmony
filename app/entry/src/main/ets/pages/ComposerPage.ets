@@ -8,7 +8,8 @@ import { ForumSession, forumSession } from '../models/ForumSession';
 import { forumApi, RequestCancellation } from '../services/ForumApi';
 import { materialFor } from '../services/MaterialPolicy';
 import { RichPostContent, postContentUrl } from '../components/RichPostContent';
-import { LOCAL_DRAFT_STORE, localDraftAttachments, parseDraftTarget, recordLocalDraftMetadata, draftMetadataKey, DraftTarget } from '../services/DraftRepository';
+import { LOCAL_DRAFT_STORE, localDraftAttachments, parseDraftTarget, recordLocalDraftMetadata, draftMetadataKey, DraftTarget,
+  writeLocalDraft, waitForDraftWrite, removeLocalDraft } from '../services/DraftRepository';
 
 interface DraftAttachment { id: string; uri: string; name: string; mime: string; size: number; }
 interface NewTopicDraft { version: number; title: string; categoryId: number; tags: string; raw: string; }
@@ -73,10 +74,14 @@ export struct ComposerPage {
   @Local loading: boolean = false;
   @Local submitting: boolean = false;
   @Local picking: boolean = false;
+  @Local closingDraft: boolean = false;
   @Local permitted: boolean = false;
   @Local attachments: DraftAttachment[] = [];
   @Local showEmoji: boolean = false;
   @Local saveMessage: string = '';
+  @Local saveFailed: boolean = false;
+  private draftRevision: number = 0;
+  private categoryClearedByPermissions: boolean = false;
   @Local previewing: boolean = false;
   @Local previewBusy: boolean = false;
   @Local previewCooked: string = '';
@@ -87,7 +92,7 @@ export struct ComposerPage {
   private draftKey: string = '';
   private store: preferences.Preferences | undefined = undefined;
   private saveTimer: number = -1;
-  private prepareGeneration: number = 0;
+  @Local prepareGeneration: number = 0;
   private writeRequest: RequestCancellation | undefined = undefined;
   private presentationActive: boolean = false;
   private submissionSucceeded: boolean = false;
@@ -121,9 +126,9 @@ export struct ComposerPage {
     if (this.presentedAsSheet && this.presentationActive && this.dismissSignal > 0) { this.requestClose(); }
   }
 
-  @Monitor('picking', 'submitting')
+  @Monitor('picking', 'submitting', 'closingDraft')
   notifyDismissAvailability(): void {
-    if (this.presentationActive) { this.onDismissAllowedChange(!this.picking && !this.submitting); }
+    if (this.presentationActive) { this.onDismissAllowedChange(!this.picking && !this.submitting && !this.closingDraft); }
   }
 
   private presentationShown(): void {
@@ -136,7 +141,7 @@ export struct ComposerPage {
   private presentationHidden(): void {
     this.cancelPreview(true);
     this.presentationActive = false;
-    if (!this.submitting && !this.submissionSucceeded && !this.discardedDraft) { void this.saveDraft(); }
+    if (!this.closingDraft && !this.submissionSucceeded && !this.discardedDraft) { void this.saveDraft(); }
     if (!this.presentedAsSheet) { return; }
     if (this.saveTimer >= 0) { clearTimeout(this.saveTimer); this.saveTimer = -1; }
     if (!this.submissionSucceeded) {
@@ -144,6 +149,9 @@ export struct ComposerPage {
       this.writeRequest?.cancel();
       this.writeRequest = undefined;
     }
+    this.picking = false;
+    this.submitting = false;
+    this.closingDraft = false;
     this.initialized = false;
     this.loading = false;
     this.permitted = false;
@@ -164,7 +172,13 @@ export struct ComposerPage {
       this.writeRequest?.cancel();
       this.loading = false;
       if (this.saveTimer >= 0) { clearTimeout(this.saveTimer); this.saveTimer = -1; }
-      if (!this.submissionSucceeded) { void this.saveDraft(); }
+      if (!this.closingDraft && !this.submissionSucceeded) { void this.saveDraft(); }
+      this.writeRequest = undefined;
+      this.picking = false;
+      this.submitting = false;
+      this.closingDraft = false;
+      this.topicTitle = '';
+      this.saveMessage = ''; this.saveFailed = false;
       this.draftLoaded = false;
       this.draftKey = '';
       this.store = undefined;
@@ -181,7 +195,15 @@ export struct ComposerPage {
   }
 
   @Monitor('session.foreground')
-  previewForegroundChanged(): void { if (!this.session.foreground) { this.cancelPreview(true); } }
+  previewForegroundChanged(): void {
+    if (this.session.foreground) { return; }
+    this.cancelPreview(true);
+    if (this.saveTimer >= 0 && this.presentationActive && !this.submitting && !this.closingDraft) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = -1;
+      void this.saveDraft();
+    }
+  }
 
   private cancelPreview(returnToEditing: boolean): void {
     this.previewRequest?.cancel(); this.previewRequest = undefined;
@@ -230,7 +252,7 @@ export struct ComposerPage {
 
   @Computed
   get canSubmit(): boolean {
-    return this.permitted && !this.loading && !this.submitting && !this.picking &&
+    return this.permitted && !this.loading && !this.submitting && !this.picking && !this.closingDraft &&
       this.ownerId > 0 && this.session.user?.id === this.ownerId &&
       (!this.creatingTopic || (this.newTopicTitle.trim().length > 0 && this.selectedCategory() !== undefined &&
         this.topicTags().length >= (this.selectedCategory()?.minimumRequiredTags || 0))) &&
@@ -257,6 +279,7 @@ export struct ComposerPage {
 
   private validateCategorySelection(): void {
     if (this.categoryId > 0 && this.selectedCategory() === undefined) {
+      this.categoryClearedByPermissions = true;
       this.categoryId = 0;
       this.error = '草稿原分类当前不可发帖，请重新选择分类。';
     }
@@ -281,8 +304,10 @@ export struct ComposerPage {
       this.ownerId <= 0 || this.session.user?.id !== this.ownerId) { return; }
     this.initialQuoteApplied = true;
     const quote: string = this.initialQuote.trim();
-    if (!quote) { return; }
-    this.draft = `${this.draft.trimEnd()}${this.draft.trim() ? '\n\n' : ''}${quote}\n\n`;
+    if (!quote || this.draft.trimEnd().endsWith(quote)) { return; }
+    // Preserve Markdown hard breaks and existing blank lines verbatim.
+    const separator: string = !this.draft || this.draft.endsWith('\n\n') ? '' : this.draft.endsWith('\n') ? '\n' : '\n\n';
+    this.draft = this.draft + separator + quote + '\n\n';
     this.scheduleDraftSave();
   }
 
@@ -297,7 +322,17 @@ export struct ComposerPage {
       if (userId <= 0) { throw new Error(this.creatingTopic ? '请登录后再发表话题。' : '请登录后再回复或编辑。'); }
       const key: string = this.creatingTopic ? `draft_topic_${userId}` : `draft_${userId}_${this.topicId}_${this.replyTo}_${this.postId}`;
       const alreadyLoaded: boolean = this.draftLoaded && this.ownerId === userId && this.draftKey === key;
-      if (!alreadyLoaded) { this.draftLoaded = false; }
+      if (!alreadyLoaded) {
+        if (this.ownerId === userId && this.draftKey && this.draftKey !== key) { this.initialQuoteApplied = false; }
+        this.draftLoaded = false;
+        this.draftRevision = 0;
+        this.categoryClearedByPermissions = false;
+        this.store = undefined;
+        this.saveFailed = false; this.saveMessage = '';
+        this.draft = ''; this.initialRaw = ''; this.topicTitle = '';
+        this.newTopicTitle = ''; this.categoryId = 0; this.tagsText = '';
+        this.categories = []; this.attachments = []; this.permitted = false;
+      }
       this.ownerId = userId;
       this.draftKey = key;
       if (this.creatingTopic) {
@@ -309,12 +344,13 @@ export struct ComposerPage {
       } else {
         const topic: TopicDetail = await forumApi.fetchTopic(this.topicId, this.replyTo || 1);
         if (request !== this.prepareGeneration || this.session.user?.id !== this.ownerId) { return; }
+        if (topic.id !== this.topicId) { throw new Error('话题不匹配，请返回后重新打开。'); }
         this.topicTitle = topic.title;
         if (this.postId > 0) {
           const posts: Post[] = await forumApi.fetchPosts(this.topicId, [this.postId]);
           if (request !== this.prepareGeneration || this.session.user?.id !== this.ownerId) { return; }
           const post: Post | undefined = posts.find((item: Post): boolean => item.id === this.postId);
-          if (post === undefined || post.topicId !== this.topicId || !post.canEdit) {
+          if (post === undefined || post.topicId !== this.topicId || post.postNumber !== this.replyTo || !post.canEdit) {
             throw new Error('当前账号没有编辑这条内容的权限。');
           }
           const raw: string = await forumApi.fetchPostRaw(this.postId);
@@ -331,6 +367,8 @@ export struct ComposerPage {
       try {
         const store: preferences.Preferences = await preferences.getPreferences(context, { name: LOCAL_DRAFT_STORE });
         if (request !== this.prepareGeneration || this.session.user?.id !== this.ownerId) { return; }
+        await waitForDraftWrite(key);
+        if (request !== this.prepareGeneration || this.session.user?.id !== userId) { return; }
         this.store = store;
         const saved: preferences.ValueType = await store.get(this.draftKey, '');
         if (request !== this.prepareGeneration || this.session.user?.id !== this.ownerId) { return; }
@@ -341,6 +379,7 @@ export struct ComposerPage {
         if (request !== this.prepareGeneration || this.session.user?.id !== this.ownerId) { return; }
         this.store = undefined;
         this.draft = this.initialRaw;
+        this.saveFailed = true;
         this.saveMessage = '当前草稿暂时无法保存到本机';
       }
       if (request !== this.prepareGeneration || this.session.user?.id !== this.ownerId) { return; }
@@ -354,24 +393,39 @@ export struct ComposerPage {
     finally { if (request === this.prepareGeneration) { this.loading = false; } }
   }
 
+  // An input event may arrive after the native sheet has closed or changed owner.
+  private bindInput(change: (value: string) => void): (value: string) => void {
+    const generation: number = this.prepareGeneration;
+    return (value: string): void => {
+      if (generation === this.prepareGeneration && this.presentationActive && this.draftLoaded &&
+        this.session.user?.id === this.ownerId && !this.closingDraft && !this.submitting) {
+        change(value);
+      }
+    };
+  }
+
   private changeDraft(value: string): void {
-    if (value !== this.draft) { this.cancelPreview(true); }
+    if (value === this.draft) { return; }
+    this.cancelPreview(true);
     this.draft = value;
     this.scheduleDraftSave();
   }
 
   private changeTopicTitle(value: string): void {
+    if (this.newTopicTitle === value) { return; }
     this.newTopicTitle = value;
     this.scheduleDraftSave();
   }
 
   private changeTags(value: string): void {
+    if (this.tagsText === value) { return; }
     this.tagsText = value;
     this.scheduleDraftSave();
   }
 
   private changeCategory(index: number): void {
     if (index < 0 || index >= this.categories.length) { return; }
+    this.categoryClearedByPermissions = false;
     this.categoryId = this.categories[index].id;
     this.error = '';
     this.scheduleDraftSave();
@@ -379,35 +433,56 @@ export struct ComposerPage {
 
   private scheduleDraftSave(): void {
     if (this.saveTimer >= 0) { clearTimeout(this.saveTimer); }
-    this.saveTimer = setTimeout((): void => { this.saveDraft(); }, 450);
+    this.draftRevision++;
+    if (!this.saveFailed) { this.saveMessage = ''; }
+    this.saveTimer = setTimeout((): void => { this.saveTimer = -1; void this.saveDraft(); }, 450);
   }
 
-  private async saveDraft(): Promise<void> {
+  private async saveDraft(): Promise<boolean> {
     if (!this.draftLoaded || !this.draftKey || this.store === undefined ||
-      this.submissionSucceeded || this.discardedDraft) { return; }
+      this.submissionSucceeded || this.discardedDraft) { return false; }
+    const revision: number = this.draftRevision;
+    // A permission check can clear a restored category without a user edit.
+    // Keep the stored snapshot, including drafts containing only a category.
+    if (this.creatingTopic && this.categoryClearedByPermissions && revision === 0) { return true; }
+    // Reading the existing server text is not an edit.
+    if (!this.creatingTopic && this.draft === this.initialRaw && this.attachments.length === 0 && revision === 0) { return true; }
     const key: string = this.draftKey;
-    const owner: number = this.ownerId;
+    const generation: number = this.prepareGeneration;
+    const target: DraftTarget | undefined = parseDraftTarget(key, this.ownerId);
+    const title: string = this.topicTitle;
     const topicDraft: NewTopicDraft = { version: 1, title: this.newTopicTitle, categoryId: this.categoryId,
       tags: this.tagsText, raw: this.draft };
     const value: string = this.creatingTopic ? JSON.stringify(topicDraft) : this.draft;
     const store: preferences.Preferences = this.store;
+    const empty: boolean = this.attachments.length === 0 && (this.creatingTopic ?
+      !this.newTopicTitle.trim() && !this.draft.trim() && !this.tagsText.trim() && this.categoryId === 0 :
+      this.postId > 0 && this.draft === this.initialRaw && !this.submitting);
     try {
-      if (this.creatingTopic && !this.newTopicTitle.trim() && !this.draft.trim() &&
-        !this.tagsText.trim() && this.categoryId === 0 && this.attachments.length === 0) {
-        await store.delete(key);
-        try { await store.delete(draftMetadataKey(key)); } catch {}
+      await writeLocalDraft(key, async (): Promise<void> => {
+        if (empty) {
+          await store.delete(key);
+          try { await store.delete(draftMetadataKey(key)); } catch {}
+        } else {
+          await store.put(key, value);
+          if (target !== undefined) {
+            try { await recordLocalDraftMetadata(store, target, title, Date.now()); } catch {}
+          }
+        }
         await store.flush();
-        if (key === this.draftKey) { this.saveMessage = ''; }
-        return;
+      });
+      if (generation === this.prepareGeneration && key === this.draftKey && revision === this.draftRevision) {
+        this.saveFailed = false;
+        this.saveMessage = empty ? '' : '草稿已保存在本机';
       }
-      await store.put(key, value);
-      const target: DraftTarget | undefined = parseDraftTarget(key, owner);
-      if (target !== undefined) {
-        try { await recordLocalDraftMetadata(store, target, this.topicTitle, Date.now()); } catch {}
+      return true;
+    } catch {
+      if (generation === this.prepareGeneration && key === this.draftKey && revision === this.draftRevision) {
+        this.saveFailed = true;
+        this.saveMessage = '当前草稿暂时无法保存到本机';
       }
-      await store.flush();
-      if (key === this.draftKey) { this.saveMessage = '草稿已保存在本机'; }
-    } catch { if (key === this.draftKey) { this.saveMessage = '当前草稿暂时无法保存到本机'; } }
+      return false;
+    }
   }
 
   private insert(value: string): void {
@@ -425,7 +500,7 @@ export struct ComposerPage {
   }
 
   private async chooseAttachment(image: boolean): Promise<void> {
-    if (this.submitting || this.picking || !this.permitted) { return; }
+    if (this.closingDraft || !this.toolsEnabled || !this.presentationActive) { return; }
     this.picking = true;
     this.notifyDismissAvailability();
     this.error = '';
@@ -466,14 +541,21 @@ export struct ComposerPage {
           name: name, mime: attachmentMime(name), size: stat.size };
         this.attachments = this.attachments.concat([selected]);
         draftAttachments.set(this.draftKey, this.attachments);
+        this.scheduleDraftSave();
       } finally { if (file !== undefined) { await fileIo.close(file); } }
-    } catch (error) { this.error = composerError(error); }
-    finally { this.picking = false; this.notifyDismissAvailability(); }
+    } catch (error) {
+      if (generation === this.prepareGeneration && this.session.user?.id === owner && this.presentationActive) {
+        this.error = composerError(error);
+      }
+    } finally {
+      if (generation === this.prepareGeneration) { this.picking = false; this.notifyDismissAvailability(); }
+    }
   }
 
   private removeAttachment(id: string): void {
     this.attachments = this.attachments.filter((item: DraftAttachment): boolean => item.id !== id);
     draftAttachments.set(this.draftKey, this.attachments);
+    if (!this.submitting) { this.scheduleDraftSave(); }
   }
 
   private async attachmentBytes(attachment: DraftAttachment): Promise<ArrayBuffer> {
@@ -489,7 +571,7 @@ export struct ComposerPage {
   }
 
   private async submit(): Promise<void> {
-    if (!this.canSubmit) { return; }
+    if (this.submitting || this.picking || this.closingDraft || !this.presentationActive || !this.canSubmit) { return; }
     this.cancelPreview(true);
     this.submitting = true;
     this.notifyDismissAvailability();
@@ -515,6 +597,7 @@ export struct ComposerPage {
         this.categories = categories;
         this.permitted = categories.length > 0;
         if (this.selectedCategory() === undefined) {
+          this.categoryClearedByPermissions = true;
           this.categoryId = 0;
           throw new Error('所选分类当前不可发帖，请重新选择分类。');
         }
@@ -523,10 +606,12 @@ export struct ComposerPage {
       } else {
         const topic: TopicDetail = await forumApi.fetchTopic(this.topicId, this.replyTo || 1, cancellation);
         ensureOwner();
+        if (topic.id !== this.topicId) { throw new Error('话题不匹配，请返回后重新打开。'); }
         if (this.postId > 0) {
           const posts: Post[] = await forumApi.fetchPosts(this.topicId, [this.postId], cancellation);
           ensureOwner();
-          if (!posts.some((post: Post): boolean => post.id === this.postId && post.topicId === this.topicId && post.canEdit)) {
+          if (!posts.some((post: Post): boolean => post.id === this.postId && post.topicId === this.topicId &&
+            post.postNumber === this.replyTo && post.canEdit)) {
             throw new Error('当前账号已无权编辑此内容。');
           }
         } else if (!topic.canReply) { throw new Error('该话题已关闭，或当前账号已无回复权限。'); }
@@ -551,6 +636,14 @@ export struct ComposerPage {
       } else {
         const post: Post = this.postId > 0 ? await forumApi.updatePost(this.postId, this.draft, cancellation) :
           await forumApi.createPost(this.topicId, this.draft, this.replyTo > 0 ? this.replyTo : undefined, cancellation);
+        // Confirm the receipt belongs to this editor before removing its draft.
+        if (!Number.isSafeInteger(post.id) || post.id <= 0 || post.topicId !== this.topicId ||
+          !Number.isSafeInteger(post.postNumber) || post.postNumber <= 0 ||
+          (this.postId > 0 && (post.id !== this.postId || post.postNumber !== this.replyTo)) ||
+          (this.postId === 0 && post.postNumber <= Math.max(1, this.replyTo)) ||
+          (this.postId === 0 && this.replyTo > 0 && post.replyToPostNumber > 0 && post.replyToPostNumber !== this.replyTo)) {
+          throw new Error('提交结果未确认，请先回到话题核对，避免重复提交。');
+        }
         submittedPostNumber = post.postNumber;
       }
       ensureOwner();
@@ -561,9 +654,11 @@ export struct ComposerPage {
       const completedStore: preferences.Preferences | undefined = this.store;
       if (completedStore !== undefined) {
         try {
-          await completedStore.delete(completedDraftKey);
-          try { await completedStore.delete(draftMetadataKey(completedDraftKey)); } catch {}
-          await completedStore.flush();
+          await writeLocalDraft(completedDraftKey, async (): Promise<void> => {
+            await completedStore.delete(completedDraftKey);
+            try { await completedStore.delete(draftMetadataKey(completedDraftKey)); } catch {}
+            await completedStore.flush();
+          });
         } catch {}
       }
       draftAttachments.delete(completedDraftKey);
@@ -576,11 +671,13 @@ export struct ComposerPage {
       this.newTopicTitle = '';
       this.categoryId = 0;
       this.tagsText = '';
+      const message: string = created !== undefined ? (created.queued ? '话题已提交，等待审核后显示' : '话题已发表') :
+        (this.postId > 0 ? '修改已保存' : '回复已发表');
+      try { this.getUIContext().getPromptAction().showToast({ message: message }); }
+      catch { /* A detached prompt host cannot invalidate the server receipt. */ }
       if (created !== undefined) {
-        this.getUIContext().getPromptAction().showToast({ message: created.queued ? '话题已提交，等待审核后显示' : '话题已发表' });
         if (!created.queued) { this.onTopicCreated(created.topicId, created.postNumber); }
       } else {
-        this.getUIContext().getPromptAction().showToast({ message: this.postId > 0 ? '修改已保存' : '回复已发表' });
         this.onSubmitted(submittedPostNumber);
       }
       this.onDone();
@@ -590,13 +687,16 @@ export struct ComposerPage {
         await this.saveDraft();
       }
     } finally {
-      if (this.writeRequest === cancellation) { this.writeRequest = undefined; }
-      this.submitting = false;
-      this.notifyDismissAvailability();
+      if (this.writeRequest === cancellation) {
+        this.writeRequest = undefined;
+        this.submitting = false;
+        this.notifyDismissAvailability();
+      }
     }
   }
 
   private leave(): boolean {
+    if (this.closingDraft) { return true; }
     if (this.submitting || this.picking) {
       this.getUIContext().getPromptAction().showToast({ message: this.submitting ? '正在提交，请稍候' : '请先完成文件选择' });
       return true;
@@ -604,29 +704,52 @@ export struct ComposerPage {
     if (!this.draftLoaded) { return false; }
     if (this.draft !== this.initialRaw || this.attachments.length > 0 ||
       (this.creatingTopic && (this.newTopicTitle.length > 0 || this.categoryId > 0 || this.tagsText.length > 0))) {
-      this.getUIContext().showAlertDialog({ title: '保存草稿？', message: '', backgroundColor: $r('app.color.surface'),
-        primaryButton: { value: '保存草稿', action: (): void => { this.saveDraft().then((): void => { this.onDone(); }); } },
-        secondaryButton: { value: '丢弃', fontColor: $r('app.color.error'), action: (): void => { this.discard(); } } });
+      const generation: number = this.prepareGeneration;
+      const key: string = this.draftKey;
+      this.getUIContext().showAlertDialog({ title: '保存草稿？',
+        message: this.attachments.length > 0 ? '未上传的附件仅在本次运行中保留。' : '',
+        backgroundColor: $r('app.color.surface'),
+        primaryButton: { value: '保存草稿', action: (): void => { void this.closeDraft(true, generation, key); } },
+        secondaryButton: { value: '丢弃', fontColor: $r('app.color.error'),
+          action: (): void => { void this.closeDraft(false, generation, key); } } });
       return true;
     }
     return false;
   }
 
-  private async discard(): Promise<void> {
+  private async closeDraft(keep: boolean, generation: number, key: string): Promise<void> {
+    const owner: number = this.ownerId;
+    const current = (): boolean => this.presentationActive && generation === this.prepareGeneration &&
+      key === this.draftKey && owner > 0 && this.session.user?.id === owner;
+    if (!current() || !this.draftLoaded || this.closingDraft || this.submitting || this.picking) { return; }
+    this.closingDraft = true;
     if (this.saveTimer >= 0) { clearTimeout(this.saveTimer); this.saveTimer = -1; }
-    if (this.store !== undefined && this.draftKey) {
-      await this.store.delete(this.draftKey);
-      try { await this.store.delete(draftMetadataKey(this.draftKey)); } catch {}
-      await this.store.flush();
+    try {
+      if (keep) {
+        if (!await this.saveDraft()) {
+          if (current()) { this.error = '保存草稿失败，请重试或复制正文。'; }
+          return;
+        }
+      } else {
+        const target: DraftTarget | undefined = parseDraftTarget(key, owner);
+        if (this.store !== undefined && target !== undefined) {
+          await removeLocalDraft(this.store, target, owner);
+        }
+        if (!current()) { return; }
+        draftAttachments.delete(key);
+        this.draft = this.initialRaw;
+        this.newTopicTitle = '';
+        this.categoryId = 0;
+        this.tagsText = '';
+        this.attachments = [];
+        this.discardedDraft = true;
+      }
+      if (current()) { this.onDone(); }
+    } catch {
+      if (current()) { this.error = keep ? '保存草稿失败，请重试。' : '未能删除草稿，请重试。'; }
+    } finally {
+      if (current()) { this.closingDraft = false; }
     }
-    draftAttachments.delete(this.draftKey);
-    this.draft = this.initialRaw;
-    this.newTopicTitle = '';
-    this.categoryId = 0;
-    this.tagsText = '';
-    this.attachments = [];
-    this.discardedDraft = true;
-    this.onDone();
   }
 
   @Builder
@@ -663,7 +786,7 @@ export struct ComposerPage {
         .borderRadius(0).padding({ left: 0, right: 0 }).maxLength(255)
         .enabled(this.permitted && !this.loading && !this.submitting && !this.picking)
         .onFocus((): void => { this.showEmoji = false; })
-        .onChange((value: string): void => { this.changeTopicTitle(value); }).id('composer_topic_title')
+        .onChange(this.bindInput((value: string): void => { this.changeTopicTitle(value); })).id('composer_topic_title')
       Divider().color($r('app.color.divider')).strokeWidth(0.5)
       Row({ space: 8 }) {
         Text('分类').fontSize(13).fontColor($r('app.color.text_secondary'))
@@ -679,7 +802,7 @@ export struct ComposerPage {
         .backgroundColor(Color.Transparent).borderRadius(0).padding({ left: 0, right: 0 }).maxLength(512)
         .enabled(this.permitted && !this.loading && !this.submitting && !this.picking)
         .onFocus((): void => { this.showEmoji = false; })
-        .onChange((value: string): void => { this.changeTags(value); }).id('composer_topic_tags')
+        .onChange(this.bindInput((value: string): void => { this.changeTags(value); })).id('composer_topic_tags')
       Divider().color($r('app.color.divider')).strokeWidth(0.5)
     }.width('100%')
   }
@@ -709,14 +832,17 @@ export struct ComposerPage {
   @Builder
   editorFeedback() {
     if (this.loading) { LoadingProgress().width(24).height(24) }
-    if (this.error) {
+    if (this.error || (this.replySheet && this.saveFailed)) {
       Column({ space: 6 }) {
-        Text(this.error).fontSize(13).fontColor($r('app.color.text_primary')).width('100%').maxLines(this.creatingTopic ? 3 : 2)
+        Text(this.error || this.saveMessage).fontSize(13).fontColor($r('app.color.text_primary')).width('100%').maxLines(this.creatingTopic ? 3 : 2)
+          .minFontSize('12vp').maxFontSize(13).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .constraintSize({ maxHeight: this.replySheet && this.keyboardVisible ? 32 : 96 })
         if (!this.permitted) {
             Button('重新检查权限', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(40).enabled(!this.loading && !this.submitting)
             .onClick(() => { this.initialized = false; void this.prepare(); })
         }
-      }.width('100%').padding(12).backgroundColor($r('app.color.selected_background')).borderRadius(12)
+      }.width('100%').padding(this.replySheet ? 4 : 12)
+        .backgroundColor($r('app.color.selected_background')).borderRadius(12)
     }
   }
 
@@ -737,8 +863,9 @@ export struct ComposerPage {
             }.width('100%')
           }, (attachment: DraftAttachment): string => attachment.id)
         }.width('100%').padding({ left: 8, right: 8 })
-      }.width('100%').constraintSize({ maxHeight: this.replySheet && this.keyboardVisible ? 44 : this.presentedAsSheet ? 72 : 144 })
-        .scrollBar(BarState.Off)
+      }.width('100%').constraintSize({ maxHeight: this.replySheet ?
+        (this.keyboardVisible || this.error || this.showEmoji ? 44 : 94) : this.presentedAsSheet ? 72 : 144 })
+        .scrollBar(BarState.Auto)
     }
   }
 
@@ -827,8 +954,9 @@ export struct ComposerPage {
   @Builder
   replyHeader() {
     Row({ space: 4 }) {
-      Text(this.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1).id('composer_sheet_title')
+      Text(this.topicTitle ? this.title + ' · ' + this.topicTitle : this.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_primary'))
+        .minFontSize('12vp').maxFontSize(16).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1).id('composer_sheet_title')
       Button(this.previewing ? '编辑' : '预览', { buttonStyle: ButtonStyleMode.TEXTUAL }).height(44).fontSize(14)
         .fontColor($r('app.color.text_secondary'))
         .enabled(this.canPreview)
@@ -872,7 +1000,8 @@ export struct ComposerPage {
         Blank()
       }
       Button(this.submitting ? '提交中' : this.postId > 0 ? '保存' : '发表回复', { type: ButtonType.Normal })
-        .height(40).fontSize(14).borderRadius(12)
+        .width(64).height(40).padding({ left: 4, right: 4 }).fontSize(14).borderRadius(12)
+        .labelStyle({ minFontSize: '12vp', maxFontSize: 14, maxLines: 1, overflow: TextOverflow.Ellipsis })
         .backgroundColor(this.canSubmit ? $r('app.color.accent') : $r('app.color.selected_background'))
         .fontColor(this.canSubmit ? $r('app.color.on_accent') : $r('app.color.text_secondary')).enabled(this.canSubmit)
         .onClick(() => { void this.submit(); }).id('composer_submit')
@@ -912,7 +1041,7 @@ export struct ComposerPage {
           .backgroundColor(Color.Transparent).borderRadius(0).padding({ top: 8, bottom: 8, left: 0, right: 0 })
           .layoutWeight(1).width('100%').maxLength(65536).enabled(this.permitted && !this.loading && !this.submitting)
           .onFocus((): void => { this.showEmoji = false; this.topicFieldsExpanded = false; })
-          .onChange((value: string): void => { this.changeDraft(value); }).id('composer_text_area')
+          .onChange(this.bindInput((value: string): void => { this.changeDraft(value); })).id('composer_text_area')
         this.attachmentList()
         if (this.saveMessage) { Text(this.saveMessage).fontSize(11).fontColor($r('app.color.text_secondary')).width('100%') }
       } else {
@@ -924,7 +1053,7 @@ export struct ComposerPage {
           .layoutWeight(1).width('100%')
           .maxLength(65536).enabled(this.permitted && !this.loading && !this.submitting)
           .onFocus((): void => { this.showEmoji = false; })
-          .onChange((value: string): void => { this.changeDraft(value); }).id('composer_text_area')
+          .onChange(this.bindInput((value: string): void => { this.changeDraft(value); })).id('composer_text_area')
         this.attachmentList()
       }
       if (!this.previewing && this.showEmoji && (!this.replySheet || !this.keyboardVisible)) { this.emojiPalette() }
@@ -943,7 +1072,7 @@ export struct ComposerPage {
             .onClick(() => { void this.submit(); }).id('composer_submit')
         }.width('100%').padding({ top: 2, bottom: 2 }).systemMaterial(materialFor(this.appearance))
       }
-    }.width('100%').height('100%').padding({ left: this.replySheet ? 16 : 18, right: this.replySheet ? 16 : 18,
+    }.width('100%').height('100%').enabled(!this.closingDraft).padding({ left: this.replySheet ? 16 : 18, right: this.replySheet ? 16 : 18,
       top: this.replySheet ? 0 : this.presentedAsSheet ? 4 : 16,
       bottom: (this.replySheet ? 8 : 12) + (this.presentedAsSheet ? this.bottomInset : 0) })
   }

@@ -21,6 +21,7 @@ export struct NativeForumImage {
   @Param ownerId: number = forumSession.user?.id || 0;
   @Param accessibleLabel: string = '图片';
   @Param previewImageAspectRatio: number = 1;
+  @Param placeholderHeight: number = 0;
   @Event onNaturalSize: (width: number, height: number) => void = (_width: number, _height: number): void => {};
   @Local sessionRef: ForumSession = forumSession;
   @Local cachedUri: string = '';
@@ -171,8 +172,9 @@ export struct NativeForumImage {
       LoadingProgress().width(24).height(24).color($r('sys.color.brand'))
         .accessibilityText('正在加载' + this.accessibleLabel)
     } else if (this.failed) {
-      Text('图片暂不可用')
-        .fontSize(11)
+      Text(this.placeholderHeight >= 44 ? '加载失败，点击重试' : '图片暂不可用')
+        .constraintSize({ minHeight: this.placeholderHeight >= 44 ? 44 : 0 })
+        .fontSize(this.placeholderHeight >= 44 ? 14 : 11)
         .fontColor($r('sys.color.font_secondary'))
         .maxLines(2)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -190,6 +192,11 @@ export struct NativeForumImage {
         .width('100%')
         .height('100%')
         .aspectRatio(this.previewImageAspectRatio)
+    } else if (this.placeholderHeight > 0 && !this.cachedUri) {
+      // The decoded strip can be far taller than the clipped post preview.
+      Stack({ alignContent: Alignment.Top }) {
+        Stack() { this.imageContent() }.width('100%').height(this.placeholderHeight)
+      }.width('100%').height('100%')
     } else {
       Stack() { this.imageContent() }
         .width('100%')

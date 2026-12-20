@@ -1,9 +1,9 @@
 import { Category, TopicListItem, TopicPage, TopicFeedFilter, topicFeedFilters, flattenCategories } from '../models/ForumModels';
-import { forumApi, ForumApiError, ForumErrorKind, RequestCancellation } from '../services/ForumApi';
+import { forumApi, ForumApiError, ForumErrorKind, RequestCancellation, ReadPriority } from '../services/ForumApi';
 import { AppearanceSettings } from '../models/AppearanceSettings';
 import { TopicRow, PinnedTopicsBlock, ForumErrorView } from './ForumComponents';
 import { splitTopicFeed, TopicFeedSections } from '../services/TopicFeedPresentation';
-import { firstUnreadPostNumber } from '../services/ReadingPreferences';
+import { firstUnreadPostNumber, TOPIC_COLUMN_WIDTH, FEED_SIDE_PADDING } from '../services/ReadingPreferences';
 
 @ComponentV2
 export struct TopicFeed {
@@ -15,9 +15,11 @@ export struct TopicFeed {
   @Param sortOrder: string = '';
   @Param topPeriod: string = 'weekly';
   @Param reloadSignal: number = 0;
+  @Param connectionVersion: number = 0;
   @Param ownerId: number = 0;
   @Param refreshTopSignal: number = 0;
   @Param active: boolean = true;
+  @Param foreground: boolean = true;
   @Param prefetch: boolean = false;
   @Param filterIndex: number = 0;
   @Param appearance: AppearanceSettings = new AppearanceSettings();
@@ -38,13 +40,19 @@ export struct TopicFeed {
   @Local loaded: boolean = false;
   @Local error: string = '';
   @Local needsVerification: boolean = false;
-  private generation: number = 0;
+  @Local retrying: boolean = false;
+  @Local generation: number = 0;
+  private failedReset: boolean = true;
+  private loadedOwner: number = -1;
+  private loadedSession: number = -1;
   private request: RequestCancellation | undefined = undefined;
   private autoTimer: number = -1;
   private visible: boolean = false;
   private consumedRefreshTopSignal: number = 0;
   private pendingTopRefresh: boolean = false;
   private requestIsInitial: boolean = false;
+  private checkingConnection: boolean = false;
+  private queuedRead: ReadPriority | undefined = undefined;
 
   @Computed
   get sections(): TopicFeedSections { return splitTopicFeed(this.items); }
@@ -52,6 +60,11 @@ export struct TopicFeed {
   private openItem(item: TopicListItem): void {
     this.onOpenTopic(item.topic.id, firstUnreadPostNumber(item.topic.lastReadPostNumber ?? 0,
       item.topic.highestPostNumber ?? item.topic.postsCount, this.appearance.openAtUnread));
+  }
+
+  private openPinned(id: number): void {
+    const item: TopicListItem | undefined = this.sections.pinned.find((row: TopicListItem): boolean => row.topic.id === id);
+    if (item !== undefined) { this.openItem(item); }
   }
 
   @Monitor('browseCategoryId', 'tagName', 'sortOrder', 'topPeriod')
@@ -62,7 +75,7 @@ export struct TopicFeed {
 
   @Monitor('refreshTopSignal', 'active')
   refreshLatestFromTop(): void {
-    if (!this.visible || !this.active || this.categoryId > 0) {
+    if (!this.visible || !this.active || !this.foreground || this.categoryId > 0 || this.retrying) {
       // A home refresh belongs only to the page selected when it was requested.
       this.consumedRefreshTopSignal = this.refreshTopSignal;
       this.pendingTopRefresh = false;
@@ -77,14 +90,36 @@ export struct TopicFeed {
     if (!this.pendingTopRefresh || this.busy) { return; }
     this.pendingTopRefresh = false;
     this.refreshing = true;
-    void this.load(true);
+    void this.load(true, !!this.error);
   }
 
   private refreshFromPull(): void {
     // Setting refreshing from the tab signal may also emit native onRefreshing.
-    if (!this.visible || !this.active || this.busy) { return; }
+    if (!this.visible || !this.active || !this.foreground || this.busy) { return; }
     this.refreshing = true;
-    void this.load(true);
+    void this.load(true, !!this.error);
+  }
+
+  // Bind the action to the failed request, including the original page direction.
+  private retryAction(): () => void {
+    const generation: number = this.generation;
+    const owner: number = this.ownerId;
+    return (): void => {
+      if (!this.visible || !this.active || !this.foreground || this.busy || !this.error ||
+        this.needsVerification || generation !== this.generation || owner !== this.ownerId) { return; }
+      this.pendingTopRefresh = false;
+      void this.load(this.failedReset, true);
+    };
+  }
+
+  @Monitor('foreground')
+  foregroundChanged(): void {
+    if (!this.foreground) {
+      this.pendingTopRefresh = false;
+      this.consumedRefreshTopSignal = this.refreshTopSignal;
+      if (this.retrying) { this.cancelRequest(); }
+    }
+    this.configureTimer();
   }
 
   private ensureInitialContent(): void {
@@ -102,9 +137,17 @@ export struct TopicFeed {
     this.configureTimer();
   }
 
+  private resetRows(): void {
+    this.items = []; this.page = 0; this.hasMore = true; this.loaded = false;
+  }
+
   private cancelRequest(): void {
+    // The old rows were retained only while the new endpoint was being checked.
+    if (this.checkingConnection) { this.resetRows(); this.checkingConnection = false; }
     this.request?.cancel();
     this.request = undefined;
+    this.queuedRead = undefined;
+    this.retrying = false;
     this.generation++;
     this.busy = false;
     this.refreshing = false;
@@ -120,12 +163,22 @@ export struct TopicFeed {
     this.configureTimer();
   }
 
+  @Monitor('connectionVersion')
+  connectionChanged(): void {
+    // Keep an already successful page usable only for the same owner and session.
+    if (this.visible && this.active && this.foreground && this.loaded && this.items.length > 0 &&
+      !this.busy && !this.error && this.ownerId === this.loadedOwner &&
+      this.loadedSession === forumApi.getSessionGeneration()) {
+      void this.load(true, false, true);
+    } else { this.onReload(); }
+  }
+
   @Monitor('reloadSignal', 'ownerId')
   onReload(): void {
     this.cancelRequest();
     this.pendingTopRefresh = false;
     this.consumedRefreshTopSignal = this.refreshTopSignal;
-    this.items = []; this.page = 0; this.hasMore = true; this.loaded = false;
+    this.resetRows();
     this.error = ''; this.needsVerification = false;
     // Login/logout invalidates every cached page. Only the current page and its
     // prefetched neighbors start new-session requests immediately.
@@ -134,12 +187,14 @@ export struct TopicFeed {
 
   @Monitor('active', 'prefetch', 'appearance.autoRefresh')
   onRefreshPolicy(): void {
+    // A queued neighbor is no longer speculative once the reader selects it.
+    if (this.active && this.queuedRead !== undefined) { this.queuedRead.prefetch = false; }
     if (!this.active) {
       this.pendingTopRefresh = false;
       this.consumedRefreshTopSignal = this.refreshTopSignal;
       // A neighboring page may finish its first prefetch. Background refreshes
       // and pagination never compete with the page the reader is using.
-      if (!this.prefetch || !this.requestIsInitial) { this.cancelRequest(); }
+      if (this.retrying || !this.prefetch || !this.requestIsInitial) { this.cancelRequest(); }
     }
     this.refreshLatestFromTop();
     this.ensureInitialContent();
@@ -148,9 +203,9 @@ export struct TopicFeed {
 
   private configureTimer(): void {
     if (this.autoTimer >= 0) { clearInterval(this.autoTimer); this.autoTimer = -1; }
-    if (this.visible && this.active && this.appearance.autoRefresh) {
+    if (this.visible && this.active && this.foreground && this.appearance.autoRefresh) {
       this.autoTimer = setInterval(() => {
-        if (this.visible && this.active && !this.busy) { void this.load(true); }
+        if (this.visible && this.active && this.foreground && !this.busy && !this.error) { void this.load(true); }
       }, 600000);
     }
   }
@@ -170,7 +225,7 @@ export struct TopicFeed {
     try {
       // This shares ForumApi's cache/in-flight request with category and reader pages.
       // Topic text is already visible; missing taxonomy must never block the feed.
-      const categories: Category[] = flattenCategories(await forumApi.fetchCategories());
+      const categories: Category[] = flattenCategories(await forumApi.fetchCategories(false, undefined, true));
       if (this.generation !== generation) { return; }
       this.items = this.items.map((item: TopicListItem): TopicListItem => {
         return { topic: item.topic, authorUsername: item.authorUsername, avatarUrl: item.avatarUrl,
@@ -179,7 +234,7 @@ export struct TopicFeed {
     } catch (_) {}
   }
 
-  private async load(reset: boolean): Promise<void> {
+  private async load(reset: boolean, retry: boolean = false, connectionRefresh: boolean = false): Promise<void> {
     if (!this.visible || (!this.active && (!this.prefetch || this.loaded || !reset))) { return; }
     if (this.busy && !reset) { return; }
     this.request?.cancel();
@@ -188,16 +243,21 @@ export struct TopicFeed {
     const generation: number = ++this.generation;
     this.busy = true;
     this.requestIsInitial = reset && !this.loaded;
-    this.error = '';
-    this.needsVerification = false;
+    this.checkingConnection = connectionRefresh;
+    this.retrying = retry;
+    this.queuedRead = { prefetch: this.requestIsInitial && this.prefetch && !this.active,
+      interactive: this.active && (retry || (reset && this.refreshing)) };
+    // Preserve the last failure until a retry succeeds, including when a page is hidden.
+    if (!retry) { this.error = ''; this.needsVerification = false; }
     const page: number = reset ? 0 : this.page + 1;
     const filter: TopicFeedFilter = topicFeedFilters[this.filterIndex].value;
     try {
       const result: TopicPage = this.categoryId > 0 ?
         await forumApi.fetchCategoryTopics(this.categorySlug, this.categoryId, page, token) :
         await forumApi.fetchTopicFeed(filter, page, token, { categoryId: this.browseCategoryId,
-          tagName: this.tagName, sortOrder: this.sortOrder, topPeriod: this.topPeriod });
+          tagName: this.tagName, sortOrder: this.sortOrder, topPeriod: this.topPeriod }, this.queuedRead);
       if (this.generation !== generation) { return; }
+      this.error = ''; this.needsVerification = false;
       const combined: TopicListItem[] = reset ? result.items : this.items.concat(result.items);
       const seen: Set<number> = new Set<number>();
       this.items = combined.filter((item: TopicListItem): boolean => {
@@ -206,6 +266,8 @@ export struct TopicFeed {
       });
       this.page = page;
       this.hasMore = result.hasMore;
+      this.loadedOwner = this.ownerId;
+      this.loadedSession = forumApi.getSessionGeneration();
       this.loaded = true;
       if (page === 0) { this.onFirstPageLoaded(); }
       if (this.items.some((item: TopicListItem): boolean => item.topic.categoryId > 0 && item.category === undefined)) {
@@ -213,13 +275,18 @@ export struct TopicFeed {
       }
     } catch (error) {
       if (this.generation !== generation) { return; }
+      this.pendingTopRefresh = false;
+      if (connectionRefresh) { this.resetRows(); }
+      this.failedReset = reset;
       this.error = error instanceof ForumApiError ? error.message : '话题暂时无法加载，请检查网络后重试。';
       this.needsVerification = error instanceof ForumApiError &&
         (error.kind === ForumErrorKind.VerificationRequired || error.kind === ForumErrorKind.AuthenticationRequired);
     } finally {
       if (this.generation === generation) {
-        this.busy = false; this.refreshing = false; this.requestIsInitial = false;
+        this.busy = false; this.refreshing = false; this.requestIsInitial = false; this.retrying = false;
         this.request = undefined;
+        this.checkingConnection = false;
+        this.queuedRead = undefined;
         this.refreshLatestFromTop();
       }
     }
@@ -259,25 +326,32 @@ export struct TopicFeed {
                   this.filterIndex === 2 ? '有未读回复的话题' : this.filterIndex === 3 ? '社区热门' : '最新动态')
                   .fontSize(11).fontColor($r('app.color.text_secondary')).padding({ right: 3 })
               }.width('100%').padding({ top: 3, bottom: 1 })
-            }
+            }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH - 2 * FEED_SIDE_PADDING })
           }
           if (!this.loaded && this.items.length === 0 && !this.error) {
             ForEach([0, 1, 2, 3], (row: number) => {
-              ListItem() { this.loadingRow() }
+              ListItem() { this.loadingRow() }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH - 2 * FEED_SIDE_PADDING })
             }, (row: number): string => `feed_loading_${row}`)
           }
           if (this.sections.pinned.length > 0) {
-            ForEach(this.sections.pinned, (item: TopicListItem) => {
-              ListItem() { TopicRow({ item: item, onOpen: (): void => { this.openItem(item); } }) }
-            }, (item: TopicListItem): string => JSON.stringify(item))
+            ListItem() {
+              PinnedTopicsBlock({ items: this.sections.pinned, highContrast: this.appearance.highContrast,
+                onOpen: (id: number): void => { this.openPinned(id); } })
+            }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH - 2 * FEED_SIDE_PADDING })
           }
           ForEach(this.sections.topics, (item: TopicListItem) => {
-            ListItem() { TopicRow({ item: item, onOpen: (): void => { this.openItem(item); } }) }
+            ListItem() { TopicRow({ item: item, highContrast: this.appearance.highContrast, onOpen: (): void => { this.openItem(item); } }) }
+              .width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH - 2 * FEED_SIDE_PADDING })
           }, (item: TopicListItem): string => JSON.stringify(item))
           ListItem() {
-            if (this.error.length > 0) {
-              ForumErrorView({ message: this.error, needsVerification: this.needsVerification,
-                onRetry: (): void => { void this.load(this.items.length === 0); }, onVerify: this.onVerify })
+            if (this.retrying) {
+              Row({ space: 10 }) {
+                LoadingProgress().width(24).height(24)
+                Text('正在重试…').fontSize(14).fontColor($r('app.color.text_secondary'))
+              }.width('100%').justifyContent(FlexAlign.Center).padding(18).id('topic_retry_progress')
+            } else if (this.error.length > 0) {
+              ForumErrorView({ message: this.error, needsVerification: this.needsVerification, compact: this.immersiveTop,
+                onRetry: this.retryAction(), onVerify: this.onVerify })
             } else if (this.busy && this.items.length > 0) {
               Row({ space: 12 }) {
                 LoadingProgress().width(24).height(24)
@@ -293,8 +367,9 @@ export struct TopicFeed {
               Text('已浏览全部话题').fontSize(13).fontColor($r('app.color.text_secondary'))
                 .width('100%').textAlign(TextAlign.Center).padding(24)
             }
-          }
-        }.width('100%').height('100%').padding({ left: 14, right: 14 }).backgroundColor($r('app.color.surface')).id('topic_feed_list')
+          }.width('100%').constraintSize({ maxWidth: TOPIC_COLUMN_WIDTH - 2 * FEED_SIDE_PADDING })
+        }.width('100%').height('100%').alignListItem(ListItemAlign.Center)
+        .padding({ left: FEED_SIDE_PADDING, right: FEED_SIDE_PADDING }).backgroundColor($r('app.color.surface')).id('topic_feed_list')
         .contentStartOffset(this.categoryId > 0 || this.immersiveTop ? this.topInset : 0)
         .contentEndOffset((this.categoryId > 0 ? 12 : 92) + this.bottomInset)
         .scrollBar(BarState.Off).onWillScroll((offset: number, state: ScrollState, source: ScrollSource): ScrollResult => {
