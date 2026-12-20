@@ -262,7 +262,8 @@ export struct SearchPage {
   }
 
   private submitSearch(): void {
-    if (!this.active || !this.visible) { return; }
+    if (!this.active || !this.visible || this.historyOwnerId !== (forumSession.user?.id ?? 0) ||
+      this.historyScopeId !== this.topicScopeId) { return; }
     const target: TopicLink | undefined = this.directTopic;
     if (target === undefined) { void this.search(true); return; }
     this.resumeSearch = false;
@@ -273,7 +274,8 @@ export struct SearchPage {
   }
 
   private async search(reset: boolean): Promise<void> {
-    if (!this.active || !this.visible || (this.busy && !reset)) { return; }
+    if (!this.active || !this.visible || (this.busy && !reset) ||
+      this.historyOwnerId !== (forumSession.user?.id ?? 0) || this.historyScopeId !== this.topicScopeId) { return; }
     const compiled: ForumSearchQuery = reset ? buildForumSearchQuery(this.criteria(), this.topicScopeId) : { query: this.submittedQuery, error: '' };
     if (compiled.error || !compiled.query) { this.clearResults(); this.error = compiled.error; return; }
     // A sort, resumed request or filter reset is not an explicit open action.

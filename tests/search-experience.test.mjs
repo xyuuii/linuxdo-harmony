@@ -182,7 +182,7 @@ test('the production topic-search page preserves multiple floor hits and rejects
     'forumApi', 'forumSession', 'plainText', 'Edge', compiled)(module, policy.buildForumSearchQuery, models.searchOrders,
     load('services/ForumApi.ets', { ...models, ...wire }).RequestCancellation,
     load('services/ForumApi.ets', { ...models, ...wire }).ForumApiError, ForumErrorKind, api, session, value => value, { Top: 0 });
-  const page = { active: true, visible: true, topicScopeId: 42, busy: false, orderIndex: 0, items: [], postMatches: [],
+  const page = { active: true, visible: true, historyOwnerId: 7, historyScopeId: 42, topicScopeId: 42, busy: false, orderIndex: 0, items: [], postMatches: [],
     criteria: () => entry('关键词'), historyEntry: () => entry('关键词'), listScroller: { scrollEdge: () => {} },
     remember: async () => {}, excerpts: new Map(), postNumbers: new Map() };
   await module.exports.call(page, true);
@@ -204,12 +204,13 @@ test('only explicit unfiltered global submissions open a link, without a search 
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
   }).outputText;
   const module = { exports: {} };
-  new Function('module', 'exports', 'parseTopicLink', compiled)(module, module.exports, parseTopicLink);
+  new Function('module', 'exports', 'parseTopicLink', 'forumSession', compiled)(
+    module, module.exports, parseTopicLink, { user: { id: 7 } });
   const page = new module.exports.Search();
   const opened = [];
   let searches = 0, cancelled = 0;
   const query = '  https://linux.do/t/topic/42/17?u=guest#reply  ';
-  Object.assign(page, { active: true, visible: true, topicScopeId: 0, filterCount: 0, query, busy: true,
+  Object.assign(page, { active: true, visible: true, historyOwnerId: 7, historyScopeId: 0, topicScopeId: 0, filterCount: 0, query, busy: true,
     resumeSearch: true, request: { cancel: () => { ++cancelled; } }, search: () => { ++searches; },
     onOpenTopic: (...args) => opened.push(args) });
   page.submitSearch();
@@ -220,7 +221,7 @@ test('only explicit unfiltered global submissions open a link, without a search 
   assert.equal(page.query, '');
   for (const [topicScopeId, filterCount, text] of [[42, 0, query], [0, 1, query], [0, 0, '普通查询'],
     [0, 0, 'https://linux.do.evil.test/t/42']]) {
-    Object.assign(page, { topicScopeId, filterCount, query: text });
+    Object.assign(page, { topicScopeId, historyScopeId: topicScopeId, filterCount, query: text });
     page.submitSearch();
   }
   assert.equal(searches, 4);
@@ -271,9 +272,9 @@ test('implicit search paths never send, save or navigate an unfiltered direct to
 test('scoped and filtered text searches retain their criteria even for a link-shaped query', async () => {
   const { page, calls, opened } = searchScreen();
   page.query = 'https://linux.do/t/topic/11/73';
-  page.topicScopeId = 11;
+  page.historyScopeId = page.topicScopeId = 11;
   await page.search(true);
-  page.topicScopeId = 0;
+  page.historyScopeId = page.topicScopeId = 0;
   page.author = 'demo';
   await page.search(true);
   assert.deepEqual(calls, [page.query + ' topic:11', page.query + ' @demo']);
@@ -444,4 +445,27 @@ test('catalog: an interrupted first search resumes once with the same scope and 
   assert.equal(calls[1].order,models.searchOrders[2].value);
   assert.deepEqual(page.items.map(v=>v.topic.id),[7]);
   assert.equal(remembered.length,1);
+});
+
+test('cross review: a search submit, sort or page request before the owner monitor may not reuse old input', async () => {
+  for (const action of ['submit', 'link', 'sort', 'next']) {
+    const { page, session, calls, opened, remembered } = searchScreen();
+    page.query = action === 'link' ? 'https://linux.do/t/topic/42/7' : 'private filter';
+    page.submittedQuery = page.query;
+    session.user = { id: 8 };
+    if (action === 'submit' || action === 'link') page.submitSearch();
+    else await page.search(action === 'sort');
+    await finishCatalog();
+    assert.deepEqual([calls, opened, remembered], [[], [], []], action);
+  }
+});
+
+test('independent QA: changing topic scope within one account also isolates pending search text', async () => {
+  const {page,calls,remembered,opened}=searchScreen();
+  page.query='from another topic';
+  page.historyScopeId=7;
+  page.topicScopeId=8;
+  page.submitSearch();
+  await finishCatalog();
+  assert.deepEqual([calls,remembered,opened],[[],[],[]]);
 });

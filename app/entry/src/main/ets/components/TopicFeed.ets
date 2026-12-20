@@ -51,6 +51,7 @@ export struct TopicFeed {
   private consumedRefreshTopSignal: number = 0;
   private pendingTopRefresh: boolean = false;
   private requestIsInitial: boolean = false;
+  private checkingConnection: boolean = false;
   private queuedRead: ReadPriority | undefined = undefined;
 
   @Computed
@@ -136,7 +137,13 @@ export struct TopicFeed {
     this.configureTimer();
   }
 
+  private resetRows(): void {
+    this.items = []; this.page = 0; this.hasMore = true; this.loaded = false;
+  }
+
   private cancelRequest(): void {
+    // The old rows were retained only while the new endpoint was being checked.
+    if (this.checkingConnection) { this.resetRows(); this.checkingConnection = false; }
     this.request?.cancel();
     this.request = undefined;
     this.queuedRead = undefined;
@@ -171,7 +178,7 @@ export struct TopicFeed {
     this.cancelRequest();
     this.pendingTopRefresh = false;
     this.consumedRefreshTopSignal = this.refreshTopSignal;
-    this.items = []; this.page = 0; this.hasMore = true; this.loaded = false;
+    this.resetRows();
     this.error = ''; this.needsVerification = false;
     // Login/logout invalidates every cached page. Only the current page and its
     // prefetched neighbors start new-session requests immediately.
@@ -236,6 +243,7 @@ export struct TopicFeed {
     const generation: number = ++this.generation;
     this.busy = true;
     this.requestIsInitial = reset && !this.loaded;
+    this.checkingConnection = connectionRefresh;
     this.retrying = retry;
     this.queuedRead = { prefetch: this.requestIsInitial && this.prefetch && !this.active,
       interactive: this.active && (retry || (reset && this.refreshing)) };
@@ -268,9 +276,7 @@ export struct TopicFeed {
     } catch (error) {
       if (this.generation !== generation) { return; }
       this.pendingTopRefresh = false;
-      if (connectionRefresh) {
-        this.items = []; this.page = 0; this.hasMore = true; this.loaded = false;
-      }
+      if (connectionRefresh) { this.resetRows(); }
       this.failedReset = reset;
       this.error = error instanceof ForumApiError ? error.message : '话题暂时无法加载，请检查网络后重试。';
       this.needsVerification = error instanceof ForumApiError &&
@@ -279,6 +285,7 @@ export struct TopicFeed {
       if (this.generation === generation) {
         this.busy = false; this.refreshing = false; this.requestIsInitial = false; this.retrying = false;
         this.request = undefined;
+        this.checkingConnection = false;
         this.queuedRead = undefined;
         this.refreshLatestFromTop();
       }

@@ -416,7 +416,8 @@ function badgeRuntime() {
   const declaration=source('models/ForumSession').replace(/^import .*;\n/gm,'')
     .replace('@ObservedV2','').replace(/@Trace /g,'');
   const { ForumSession }=load(declaration,{RequestCancellation,
-    forumApi:{ fetchUnreadSummary:token=>new Promise((resolve,reject)=>reads.push({token,resolve,reject})) }});
+    forumApi:{ fetchCurrentUser: async () => ({ id: 7 }),
+      fetchUnreadSummary:token=>new Promise((resolve,reject)=>reads.push({token,resolve,reject})) }});
   const session=new ForumSession();
   session.user={id:7}; session.foreground=true; session.unread=3;
   return {session,reads};
@@ -525,4 +526,40 @@ test('inbox: a detached toast host cannot reject or lock a failed manual read', 
   assert.equal(session.unreadRefreshes,0);
   page.rowAction(page.items[0],true)();
   assert.equal(writes.length,2);
+});
+
+test('cross review: same-account connection recheck cannot orphan the unread count behind a previous poll', async () => {
+  const { session, reads } = badgeRuntime();
+  session.unread = 4;
+  const old = session.refreshUnread();
+  void session.refreshUnread(true);
+  const refresh = session.refresh();
+  await settle();
+  reads[0].resolve({ count: 8 });
+  await old; await settle();
+  assert.equal(session.unread, 4);
+  assert.equal(reads.length, 2);
+  reads[1].resolve({ count: 3 });
+  assert.equal(await refresh, true);
+  assert.equal(session.unread, 3);
+  assert.equal(session.unreadBusy, false);
+});
+
+test('independent QA: obsolete failed poll after same-owner refresh cannot lock the next explicit read', async () => {
+  const { session, reads } = badgeRuntime();
+  const old = session.refreshUnread();
+  const next = session.refresh();
+  await settle();
+  assert.equal(reads.length, 2);
+  assert.equal(reads[0].token.isCancelled, true);
+  reads[0].reject(new Error('late poll'));
+  await old;
+  reads[1].resolve({ count: 8 });
+  await next;
+  assert.equal(session.unread, 8);
+  const check = session.refreshUnread(true);
+  assert.equal(reads.length, 3);
+  reads[2].resolve({ count: 2 });
+  await check;
+  assert.equal(session.unread, 2);
 });

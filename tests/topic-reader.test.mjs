@@ -1576,3 +1576,80 @@ test('connection: late same-session startup confirmation cannot replay a failed 
     }
   }
 });
+
+test('cross review: losing access before an account change cannot copy the previous reading position', async () => {
+  const { page, session, pins, values, api, opened, settle, productionReload, ForumApiError } =
+    await openPinnedReader([1, 4, 23]);
+  values.set('pins_8', JSON.stringify([{ id: 100, floor: 4, title: '追更' }]));
+  const read = api.fetchTopic;
+  api.fetchTopic = async () => { throw new ForumApiError('forbidden', 'denied'); };
+  await productionReload(23);
+  assert.equal(page.topic, undefined);
+  api.fetchTopic = read;
+  session.user = { id: 8 }; session.revision++;
+  page.accountChanged();
+  await settle();
+  page.hideFromNavigation();
+  await pins.load(8);
+  assert.deepEqual(opened, [23, 4]);
+  assert.equal(pins.find(8, 100).floor, 4);
+  assert.equal(JSON.parse(values.get('pins_7'))[0].floor, 23);
+});
+
+test('cross review: earlier posts may turn the current floor into a collapsed fourth child', async () => {
+  const { page, api, productionReload, layout } = readerRuntime();
+  Object.assign(page, { topicId: 100, postNumber: 7, entered: true });
+  const reply = n => ({ ...imagePost(n, 'reply'), replyToPostNumber: 2 });
+  api.fetchTopic = async () => ({ id: 100, title: 'thread', postStream: {
+    posts: [imagePost(1, 'root'), reply(7)], stream: [1, 2, 3, 4, 5, 6, 7] } });
+  api.fetchPosts = async () => [imagePost(2, 'parent'), ...[3, 4, 5, 6].map(reply)];
+  await productionReload(7); layout();
+  await page.loadSlice(true); layout();
+  assert.equal(page.pendingNumber, 0);
+  assert.equal(page.rows.at(-1).post.postNumber, 7);
+  assert.equal(page.scroller.indexCalls.at(-1)[0], 8);
+  assert.equal(page.currentPin()?.floor, 7);
+});
+
+test('cross review: an orphaned reply expansion cannot continue its old IDs on a new account', async () => {
+  const { page, api, session } = readerRuntime();
+  Object.assign(page, { topicId: 100, topicOwnerId: 7, entered: true, topic: { id: 100 } });
+  const first = Promise.withResolvers();
+  const ids = [];
+  api.fetchReplies = async id => { ids.push(id); return ids.length === 1 ? first.promise : []; };
+  const old = page.expandReplies({ rootId: 21, unloadedIds: [21, 22] });
+  session.user = { id: 8 }; session.revision++;
+  page.accountChanged();
+  first.reject(new Error('old account cancelled'));
+  await old;
+  assert.deepEqual(ids, [21]);
+  assert.equal(page.error, '');
+  assert.deepEqual(page.completedReplies, []);
+  assert.deepEqual(page.loadingReplies, []);
+});
+
+test('cross review: retry from a retained topic targets the failed jump, then releases it on local navigation', async () => {
+  const { page, productionReload, api, ForumApiError, layout } = readerRuntime();
+  Object.assign(page, { entered: true, topicId: 100 });
+  api.fetchTopic = async () => ({ id: 100, title: 'topic', postStream: {
+    posts: [imagePost(1, 'root'), imagePost(2, 'second'), imagePost(3, 'local')], stream: [1, 2, 3, 42] } });
+  await productionReload(3); layout();
+  api.fetchTopic = async () => { throw new ForumApiError('timeout', 'timeout'); };
+  await productionReload(42); layout();
+  assert.equal(page.currentNumber, 3);
+  assert.equal(page.pendingNumber || page.failedInitialFloor || page.currentNumber, 42);
+  page.jump(2); layout();
+  assert.equal(page.pendingNumber || page.failedInitialFloor || page.currentNumber, 2);
+});
+
+test('cross review: a missing target and failed first-post read cannot reset a pin to another visible floor', async () => {
+  const { page, productionReload, api, ForumApiError, layout } = readerRuntime();
+  Object.assign(page, { entered: true, topicId: 100, postNumber: 23 });
+  api.fetchTopic = async () => ({ id: 100, title: 'topic', postStream: {
+    posts: [imagePost(21, 'nearby')], stream: [1, 21, 24] } });
+  api.fetchPosts = async () => { throw new ForumApiError('timeout', 'timeout'); };
+  await productionReload(23); layout();
+  page.nativeIndexChanged(2, 2, 2);
+  assert.equal(page.currentPin(), undefined);
+  assert.equal(page.pendingNumber || page.failedInitialFloor || page.currentNumber, 23);
+});

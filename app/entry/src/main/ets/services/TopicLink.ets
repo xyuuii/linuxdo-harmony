@@ -9,7 +9,7 @@ export function parseTopicLink(input: string): TopicLink | undefined {
   if (match === null) { return undefined; }
   const parts: string[] = match[1].replace(/\/$/, '').split('/');
   if (!/^[0-9]+$/.test(parts[0])) {
-    if (!/^(?:[0-9]+[-_])?(?:[a-zA-Z_\-\u0080-\uffff]|%[0-9a-fA-F]{2})(?:[a-zA-Z0-9_\-\u0080-\uffff]|%[0-9a-fA-F]{2})*$/.test(parts[0])) {
+    if (!/^(?:[0-9]+(?=[-_].))?(?:[a-zA-Z_\-\u0080-\uffff]|%[0-9a-fA-F]{2})(?:[a-zA-Z0-9_\-\u0080-\uffff]|%[0-9a-fA-F]{2})*$/.test(parts[0])) {
       return undefined;
     }
     parts.shift();

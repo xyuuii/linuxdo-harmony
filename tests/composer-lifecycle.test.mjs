@@ -989,3 +989,32 @@ test('upgrade: temporarily unavailable categories cannot replace a restored draf
   assert.equal(next.categoryId, 9);
   assert.equal(next.raw, '新的本机文字');
 });
+
+test('cross review: a reply receipt cannot identify the original post, the parent or an earlier floor', async () => {
+  for (const number of [1, 6, 7]) {
+    const { page, api, saved, key, submitted, done } = await openFloor();
+    api.createPost = async () => ({ id: 401, topicId: 100, postNumber: number, replyToPostNumber: 7 });
+    page.changeDraft('retain my unconfirmed reply');
+    await page.submit();
+    assert.deepEqual([submitted, done], [[], []], String(number));
+    assert.equal(saved.get(key), 'retain my unconfirmed reply');
+    assert.match(page.error, /未确认/);
+  }
+});
+
+test('independent QA: a first floor cannot acknowledge a new top-level reply; the next valid receipt can', async () => {
+  const {page,api,done,submitted,saved,key}=runtime();
+  page.presentationShown();
+  await settle();
+  page.changeDraft('reply without a parent');
+  api.createPost=async()=>({id:777,topicId:100,postNumber:1,replyToPostNumber:0});
+  await page.submit();
+  assert.deepEqual(submitted,[]);
+  assert.equal(done.length,0);
+  assert.equal(saved.get(key),'reply without a parent');
+  api.createPost=async()=>({id:778,topicId:100,postNumber:2,replyToPostNumber:0});
+  await page.submit();
+  assert.deepEqual(submitted,[2]);
+  assert.equal(done.length,1);
+  assert.equal(saved.has(key),false);
+});

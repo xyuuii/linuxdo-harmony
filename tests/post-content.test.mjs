@@ -394,3 +394,13 @@ test('shared topic parser preserves valid slug links and rejects malformed IDs, 
     assert.equal(links.parseTopicLink(url), undefined, url);
   }
 });
+
+test('cross review: date slugs retain the exact topic and floor without forwarding the share query', () => {
+  for (const slug of ['2026-12-20', '123_456', '2026-3d']) {
+    assert.deepEqual(links.parseTopicLink('https://linux.do/t/' + slug + '/42/7?u=guest#reply'),
+      { id: 42, number: 7 }, slug);
+  }
+  for (const slug of ['1e4', '0x20', '2.5', '12-']) {
+    assert.equal(links.parseTopicLink('https://linux.do/t/' + slug + '/42/7'), undefined, slug);
+  }
+});

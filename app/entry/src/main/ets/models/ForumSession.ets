@@ -18,11 +18,15 @@ export class ForumSession {
   private request: RequestCancellation | undefined = undefined;
   private unreadRequest: RequestCancellation | undefined = undefined;
 
-  private resetUnread(): void {
+  private cancelUnread(): void {
     this.unreadRequest?.cancel();
     this.unreadRequest = undefined;
     this.unreadBusy = false;
     this.unreadPending = false;
+  }
+
+  private resetUnread(): void {
+    this.cancelUnread();
     this.unread = 0;
     this.failures = 0;
     this.nextPollAt = 0;
@@ -39,6 +43,10 @@ export class ForumSession {
       if ((this.user?.id || 0) !== (user?.id || 0)) {
         this.resetUnread();
         forumApi.resetSessionContext();
+      } else {
+        // The next revision invalidates the old poll even for the same account.
+        // Release its slot without discarding the badge or the backoff deadline.
+        this.cancelUnread();
       }
       this.user = user;
       this.lastError = '';

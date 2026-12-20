@@ -640,6 +640,7 @@ export struct ComposerPage {
         if (!Number.isSafeInteger(post.id) || post.id <= 0 || post.topicId !== this.topicId ||
           !Number.isSafeInteger(post.postNumber) || post.postNumber <= 0 ||
           (this.postId > 0 && (post.id !== this.postId || post.postNumber !== this.replyTo)) ||
+          (this.postId === 0 && post.postNumber <= Math.max(1, this.replyTo)) ||
           (this.postId === 0 && this.replyTo > 0 && post.replyToPostNumber > 0 && post.replyToPostNumber !== this.replyTo)) {
           throw new Error('提交结果未确认，请先回到话题核对，避免重复提交。');
         }

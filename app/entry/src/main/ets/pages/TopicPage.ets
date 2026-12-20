@@ -601,6 +601,7 @@ export struct TopicPage {
   private topicOwnerId: number = 0;
   private reactionEmojiOwnerId: number = 0;
   private reactionEmojiGeneration: number = -1;
+  private readonly replyRequests: Set<RequestCancellation> = new Set<RequestCancellation>();
   private detailRequest: RequestCancellation | undefined = undefined;
   private openingFloor: number = 0;
   private openingOwner: number = -1;
@@ -842,12 +843,16 @@ export struct TopicPage {
     this.openingFloor = 0;
     this.detailPlainError = '';
     this.detailRequest?.cancel();
+    this.cancelReplyReads();
+    this.completedReplies = [];
     this.activeShareDismiss = undefined;
     this.sharingPanelOpen = false;
     this.showTopicOptions = false;
     const owner: number = this.session.user?.id ?? 0;
     void this.pins?.load(owner);
-    if (this.topic !== undefined && owner !== this.topicOwnerId) {
+    // A denied refresh removes the body but leaves the previous viewport and route alive.
+    const previousOwner: number = this.topic !== undefined ? this.topicOwnerId : this.openingOwner;
+    if (previousOwner >= 0 && owner !== previousOwner) {
       // A retained destination can outlive login. Never seed the new owner's
       // local pin with the previous reader's floor, even when currently hidden.
       this.restoreOwnerPin = true;
@@ -987,6 +992,7 @@ export struct TopicPage {
       source === ScrollSource.OTHER_USER_INPUT;
     if (userDriven && Number.isFinite(offset) && offset !== 0 && !blocked) {
       this.pictureRestoreRevision++;
+      if (this.rows.length > 0) { this.failedInitialFloor = 0; }
       // A real drag supersedes a queued local jump. Keep an unresolved floor until
       // the viewport supplies a replacement, so its pin cannot fall back to #1.
       if (this.pendingNumber > 0 && (this.viewportAnchorNumber > 0 ||
@@ -1039,6 +1045,7 @@ export struct TopicPage {
     if (this.sliceStart > 0) { this.jump(1); }
     else {
       this.currentNumber = 1;
+      this.failedInitialFloor = 0;
       this.preserveRequestedFloor = true;
       this.highlightedId = 0;
       this.releasePendingFloor();
@@ -1082,7 +1089,7 @@ export struct TopicPage {
     }
   }
 
-  private mergePosts(posts: Post[]): void {
+  private mergePosts(posts: Post[], revealFloor: number = 0): void {
     const byId: Map<number, Post> = new Map<number, Post>();
     this.posts.forEach((post: Post): void => { byId.set(post.id, post); });
     posts.forEach((post: Post): void => {
@@ -1098,10 +1105,12 @@ export struct TopicPage {
       byId.set(post.id, post);
     });
     this.posts = Array.from(byId.values()).sort((left: Post, right: Post): number => left.postNumber - right.postNumber);
-    this.rebuild();
+    if (revealFloor > 0) { this.reveal(revealFloor); }
+    else { this.rebuild(); }
   }
 
   private reveal(number: number): void {
+    this.failedInitialFloor = 0;
     let post: Post | undefined = this.posts.find((item: Post): boolean => item.postNumber === number);
     const ancestors: number[] = [];
     while (post !== undefined) {
@@ -1224,6 +1233,7 @@ export struct TopicPage {
     this.error = '';
     this.detailPlainError = '';
     this.detailRequest?.cancel();
+    this.cancelReplyReads();
     const detailRequest: RequestCancellation = new RequestCancellation();
     this.detailRequest = detailRequest;
     let receivedDetail: boolean = false;
@@ -1263,6 +1273,9 @@ export struct TopicPage {
         if (readingEarly) {
           this.loading = false; this.refreshing = false;
           this.reveal(number);
+        } else {
+          // A failed supplemental read must not turn a nearby row into the requested floor.
+          this.pendingNumber = number;
         }
         const original: Post[] = await forumApi.fetchPosts(this.topicId, [detail.postStream.stream[0]], detailRequest);
         if (request !== this.generation || this.hidden || detailRequest.isCancelled ||
@@ -1278,7 +1291,10 @@ export struct TopicPage {
       }
     } catch (error) {
       if (request === this.generation && !this.hidden && !detailRequest.isCancelled && owner === (this.session.user?.id ?? 0)) {
-        if (!receivedDetail && !this.topic && number > 1) { this.failedInitialFloor = number; }
+        if (!receivedDetail && this.pendingNumber !== number) {
+          this.releasePendingFloor();
+          this.failedInitialFloor = number;
+        }
         // A missing numbered floor or a failed supplemental fetch does not revoke the whole topic.
         if (!receivedDetail && error instanceof ForumApiError &&
           (error.kind === ForumErrorKind.AuthenticationRequired || error.kind === ForumErrorKind.Forbidden ||
@@ -1341,7 +1357,7 @@ export struct TopicPage {
     const ids: number[] = previous ? this.previousIds.slice(-20) : this.nextIds.slice(0, 20);
     if (ids.length === 0) { return; }
     const request: number = this.generation;
-    const anchor: number = this.currentNumber;
+    const anchor: number = this.pendingNumber || this.currentNumber;
     // Manual pagination may already include the first post. Retire its separate read.
     if (previous && ids.includes(this.stream[0])) { this.detailRequest?.cancel(); }
     this.loading = true;
@@ -1349,9 +1365,10 @@ export struct TopicPage {
       const result: Post[] = await forumApi.fetchPosts(this.topicId, ids);
       if (request !== this.generation || this.hidden) { return; }
       this.consumed = Array.from(new Set<number>(this.consumed.concat(ids)));
-      if (previous) { this.sliceStart = this.stream.indexOf(ids[0]); this.pendingNumber = anchor; }
+      if (previous) { this.sliceStart = this.stream.indexOf(ids[0]); }
       else { this.sliceEnd = this.stream.indexOf(ids[ids.length - 1]); }
-      this.mergePosts(result);
+      // A previously missing parent can fold the anchor into a collapsed branch.
+      this.mergePosts(result, previous ? anchor : 0);
     } catch (error) {
       if (request === this.generation && !this.hidden) { this.error = failureMessage(error); }
     } finally {
@@ -1397,29 +1414,48 @@ export struct TopicPage {
     }
   }
 
+  private cancelReplyReads(): void {
+    this.replyRequests.forEach((request: RequestCancellation): void => { request.cancel(); });
+    this.replyRequests.clear();
+    this.loadingReplies = [];
+  }
+
   private async expandReplies(row: TopicTreeRow): Promise<void> {
+    const owner: number = this.session.user?.id ?? 0;
+    if (this.hidden || this.topicOwnerId !== owner) { return; }
+    const generation: number = this.generation;
+    const current = (): boolean => generation === this.generation && !this.hidden &&
+      owner === (this.session.user?.id ?? 0);
     this.collapsed = this.collapsed.filter((id: number): boolean => id !== row.rootId);
     this.expanded = Array.from(new Set<number>(this.expanded.concat([row.rootId])));
     this.rebuild();
     const ids: number[] = row.unloadedIds.filter((id: number): boolean => !this.completedReplies.includes(id));
     for (const id of ids) {
-      if (this.loadingReplies.includes(id) || this.hidden) { continue; }
+      if (!current()) { return; }
+      if (this.loadingReplies.includes(id)) { continue; }
+      const request: RequestCancellation = new RequestCancellation();
+      this.replyRequests.add(request);
       this.loadingReplies = this.loadingReplies.concat([id]);
       try {
         let after: number = 0;
         let more: boolean = true;
-        while (more && !this.hidden) {
-          const request: number = this.generation;
-          const replies: Post[] = await forumApi.fetchReplies(id, after);
-          if (request !== this.generation || this.hidden) { return; }
+        while (more) {
+          const replies: Post[] = await forumApi.fetchReplies(id, after, request);
+          if (!current() || request.isCancelled) { return; }
           this.mergePosts(replies);
           const next: number = replies.length === 0 ? after : Math.max(...replies.map((post: Post): number => post.postNumber));
           more = replies.length > 0 && next > after;
           after = next;
         }
         this.completedReplies = Array.from(new Set<number>(this.completedReplies.concat([id])));
-      } catch (error) { this.error = failureMessage(error); }
-      finally { this.loadingReplies = this.loadingReplies.filter((item: number): boolean => item !== id); }
+      } catch (error) {
+        if (!current() || request.isCancelled) { return; }
+        this.error = failureMessage(error);
+      } finally {
+        if (this.replyRequests.delete(request)) {
+          this.loadingReplies = this.loadingReplies.filter((item: number): boolean => item !== id);
+        }
+      }
     }
     this.rebuild();
   }
@@ -2242,7 +2278,7 @@ export struct TopicPage {
         this.startReadingTimer();
         this.reload(number);
       })
-      .onHidden(() => { this.detailRequest?.cancel(); this.savePinnedFloor(); this.dismissEndFeedback(); this.scrollPolicy.reset(); this.showPicture = false;
+      .onHidden(() => { this.detailRequest?.cancel(); this.cancelReplyReads(); this.savePinnedFloor(); this.dismissEndFeedback(); this.scrollPolicy.reset(); this.showPicture = false;
         this.quoteRequest?.cancel(); this.quoteRequest = undefined; this.showFlag = false; this.flagTarget = undefined;
         this.showHistory = false; this.historyTarget = undefined;
         this.replyAlignmentIndex = -1;

@@ -606,3 +606,37 @@ test('connection: interrupted first page still starts over on a new endpoint, an
   assert.deepEqual(ids(feed),[2]);
   feed.onReload();assert.deepEqual(ids(feed),[]);
 });
+
+test('cross review: a cancelled endpoint check cannot leave old rows validated on return', async () => {
+  for (const detach of [false, true]) {
+    const { feed, requests } = runtime();
+    feed.appear(); await finish(requests[0], [item(7)]);
+    feed.connectionVersion++;
+    feed.connectionChanged();
+    assert.deepEqual(ids(feed), [7]);
+    if (detach) feed.disappear(); else policy(feed, false);
+    assert.equal(requests[1].token.cancelled, true);
+    await finish(requests[1], [item(8)]);
+    if (detach) feed.appear(); else policy(feed, true);
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2].page, 0);
+    await finish(requests[2], [item(9)]);
+    assert.deepEqual(ids(feed), [9]);
+  }
+});
+
+test('independent QA: failed DNS result after leaving the tab cannot block a fresh retry', async () => {
+  const { feed, requests, ForumApiError } = runtime();
+  feed.appear();
+  await finish(requests[0],[item(71)]);
+  endpointChanged(feed);
+  policy(feed,false);
+  requests[1].reject(new ForumApiError('stale endpoint'));
+  await flush();
+  policy(feed,true);
+  assert.equal(requests.length,3);
+  assert.equal(feed.error,'');
+  assert.equal(requests[2].page,0);
+  await finish(requests[2],[item(26)]);
+  assert.deepEqual(ids(feed),[26]);
+});
